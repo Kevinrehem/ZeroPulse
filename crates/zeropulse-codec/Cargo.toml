@@ -1,0 +1,19 @@
+[package]
+name = "zeropulse-codec"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+zeropulse-core = { workspace = true }
+thiserror = { workspace = true }
+openh264 = { workspace = true }
+audiopus = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+] }

@@ -1,0 +1,13 @@
+Version resource of AnyDesk (1).exe
+===================================
+
+File version:    9.8.3.0
+Product version: 0.0.0.0
+
+[040904E4]
+  CompanyName: AnyDesk Software GmbH
+  FileDescription: AnyDesk
+  FileVersion: 9.8.3
+  ProductName: AnyDesk
+  ProductVersion: 9.8
+  LegalCopyright: (C) 2026 AnyDesk Software GmbH

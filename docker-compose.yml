@@ -1,0 +1,16 @@
+services:
+  zeropulse-server:
+    build: .
+    container_name: zeropulse-server
+    restart: unless-stopped
+    ports:
+      - "8080:8080/tcp"
+      - "3478:3478/udp"
+    environment:
+      ZEROPULSE_SIGNALING_BIND: "0.0.0.0:8080"
+      ZEROPULSE_RELAY_BIND: "0.0.0.0:3478"
+      ZEROPULSE_RELAY_PORT: "3478"
+      ZEROPULSE_RELAY_SECRET: "${ZEROPULSE_RELAY_SECRET:-change-me-in-production}"
+      ZEROPULSE_MAX_WS_MSG_BYTES: "65536"
+      ZEROPULSE_MAX_UDP_BYTES: "1500"
+      ZEROPULSE_RATE_LIMIT_PER_SEC: "60"

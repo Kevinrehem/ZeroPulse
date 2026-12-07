@@ -1,0 +1,188 @@
+{
+  "file" : "AnyDesk (1).exe",
+  "source" : "AnyDesk (1).exe",
+  "sizeBytes" : 8553912,
+  "format" : "PE32",
+  "kind" : "EXE",
+  "architecture" : "x86",
+  "machine" : "0x014c",
+  "subsystem" : "Windows GUI",
+  "managed" : false,
+  "timestamp" : 1792405028,
+  "timestampUtc" : "2026-10-19T10:17:08Z",
+  "linkerVersion" : "14.29",
+  "entryPointRva" : 13151,
+  "imageBase" : 4194304,
+  "sectionAlignment" : 4096,
+  "fileAlignment" : 512,
+  "sizeOfImage" : 39571456,
+  "checksum" : 8562523,
+  "characteristics" : [ "EXECUTABLE_IMAGE", "LARGE_ADDRESS_AWARE", "32BIT_MACHINE" ],
+  "dllCharacteristics" : [ "DYNAMIC_BASE", "NX_COMPAT", "TERMINAL_SERVER_AWARE" ],
+  "sections" : [ {
+    "name" : ".text",
+    "virtualAddress" : 4096,
+    "virtualSize" : 10605,
+    "rawSize" : 10752,
+    "rawOffset" : 1024,
+    "flags" : [ "CODE", "EXECUTE", "READ" ]
+  }, {
+    "name" : ".itext",
+    "virtualAddress" : 16384,
+    "virtualSize" : 31022080,
+    "rawSize" : 0,
+    "rawOffset" : 0,
+    "flags" : [ "UNINITIALIZED_DATA", "READ", "WRITE" ]
+  }, {
+    "name" : ".rdata",
+    "virtualAddress" : 31039488,
+    "virtualSize" : 1076,
+    "rawSize" : 1536,
+    "rawOffset" : 11776,
+    "flags" : [ "INITIALIZED_DATA", "READ" ]
+  }, {
+    "name" : ".data",
+    "virtualAddress" : 31043584,
+    "virtualSize" : 8501076,
+    "rawSize" : 8500224,
+    "rawOffset" : 13312,
+    "flags" : [ "INITIALIZED_DATA", "READ", "WRITE" ]
+  }, {
+    "name" : ".rsrc",
+    "virtualAddress" : 39546880,
+    "virtualSize" : 18512,
+    "rawSize" : 18944,
+    "rawOffset" : 8513536,
+    "flags" : [ "INITIALIZED_DATA", "READ" ]
+  }, {
+    "name" : ".reloc",
+    "virtualAddress" : 39567360,
+    "virtualSize" : 132,
+    "rawSize" : 512,
+    "rawOffset" : 8532480,
+    "flags" : [ "INITIALIZED_DATA", "DISCARDABLE", "READ" ]
+  } ],
+  "dataDirectories" : [ {
+    "index" : 2,
+    "name" : "resource",
+    "rva" : 39546880,
+    "size" : 18512
+  }, {
+    "index" : 4,
+    "name" : "certificate",
+    "rva" : 8532992,
+    "size" : 20920
+  }, {
+    "index" : 5,
+    "name" : "baseRelocation",
+    "rva" : 39567360,
+    "size" : 132
+  }, {
+    "index" : 6,
+    "name" : "debug",
+    "rva" : 31040128,
+    "size" : 84
+  } ],
+  "authenticode" : {
+    "certificateTablePresent" : true,
+    "verified" : false,
+    "note" : "Only the presence and size of the certificate table are reported. No hash is computed, no certificate chain is built, and nothing here is a signature validity check."
+  },
+  "imports" : {
+    "libraries" : 0,
+    "symbols" : 0,
+    "byLibrary" : [ ]
+  },
+  "exports" : {
+    "library" : null,
+    "symbols" : 0,
+    "truncated" : false
+  },
+  "resources" : {
+    "entries" : 11,
+    "extracted" : 3,
+    "iconsReassembled" : 2,
+    "budgetExhausted" : false,
+    "inventory" : [ {
+      "type" : "ICON",
+      "typeId" : 3,
+      "id" : "1",
+      "language" : 1033,
+      "sizeBytes" : 7054
+    }, {
+      "type" : "ICON",
+      "typeId" : 3,
+      "id" : "2",
+      "language" : 1033,
+      "sizeBytes" : 1640
+    }, {
+      "type" : "ICON",
+      "typeId" : 3,
+      "id" : "3",
+      "language" : 1033,
+      "sizeBytes" : 744
+    }, {
+      "type" : "ICON",
+      "typeId" : 3,
+      "id" : "4",
+      "language" : 1033,
+      "sizeBytes" : 488
+    }, {
+      "type" : "ICON",
+      "typeId" : 3,
+      "id" : "5",
+      "language" : 1033,
+      "sizeBytes" : 296
+    }, {
+      "type" : "ICON",
+      "typeId" : 3,
+      "id" : "6",
+      "language" : 1033,
+      "sizeBytes" : 4264
+    }, {
+      "type" : "ICON",
+      "typeId" : 3,
+      "id" : "7",
+      "language" : 1033,
+      "sizeBytes" : 1128
+    }, {
+      "type" : "GROUP_ICON",
+      "typeId" : 14,
+      "id" : "1000",
+      "language" : 1033,
+      "sizeBytes" : 76
+    }, {
+      "type" : "GROUP_ICON",
+      "typeId" : 14,
+      "id" : "1001",
+      "language" : 1033,
+      "sizeBytes" : 34
+    }, {
+      "type" : "VERSION",
+      "typeId" : 16,
+      "id" : "1",
+      "language" : 1033,
+      "sizeBytes" : 588
+    }, {
+      "type" : "MANIFEST",
+      "typeId" : 24,
+      "id" : "1",
+      "language" : 1033,
+      "sizeBytes" : 1541
+    } ]
+  },
+  "version" : {
+    "fileVersion" : "9.8.3.0",
+    "productVersion" : "0.0.0.0",
+    "strings" : {
+      "040904E4" : {
+        "CompanyName" : "AnyDesk Software GmbH",
+        "FileDescription" : "AnyDesk",
+        "FileVersion" : "9.8.3",
+        "ProductName" : "AnyDesk",
+        "ProductVersion" : "9.8",
+        "LegalCopyright" : "(C) 2026 AnyDesk Software GmbH"
+      }
+    }
+  }
+}

@@ -1,0 +1,21 @@
+[package]
+name = "zeropulse-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Core binary protocol, E2EE cryptography, permissions, local security, and platform traits for ZeroPulse"
+
+[dependencies]
+ed25519-dalek.workspace = true
+x25519-dalek.workspace = true
+chacha20poly1305.workspace = true
+hkdf.workspace = true
+sha2.workspace = true
+argon2.workspace = true
+rand_core.workspace = true
+zeroize.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true

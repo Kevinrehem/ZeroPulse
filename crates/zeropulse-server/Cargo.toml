@@ -1,0 +1,25 @@
+[package]
+name = "zeropulse-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Unified ZeroPulse WebSocket/TLS signaling, STUN-lite, and opaque UDP Relay server"
+
+[dependencies]
+zeropulse-net.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+futures-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+hmac.workspace = true
+sha2.workspace = true
+rand_core.workspace = true
+thiserror.workspace = true
+rustls = { workspace = true }
+tokio-rustls.workspace = true
+rustls-pemfile.workspace = true
+
+[dev-dependencies]
+zeropulse-core.workspace = true
