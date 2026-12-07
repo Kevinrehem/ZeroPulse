@@ -1,11 +1,17 @@
 //! Local secure storage: Windows DPAPI data protection, Argon2id password
 //! hashing/verification, and an in-memory brute-force rate limiter.
 
+use std::fs;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use argon2::Argon2;
-use rand_core::OsRng;
+use chacha20poly1305::aead::{Aead, KeyInit};
+use chacha20poly1305::{ChaCha20Poly1305, Nonce};
+use hkdf::Hkdf;
+use rand_core::{OsRng, RngCore};
+use sha2::Sha256;
 use thiserror::Error;
 use zeroize::Zeroizing;
 
@@ -29,6 +35,15 @@ pub enum StorageError {
 
     #[error("authentication rate-limited; retry after {retry_after:?}")]
     RateLimited { retry_after: Duration },
+
+    #[error("local secret protection failed")]
+    LocalProtectFailed,
+
+    #[error("local secret unprotection failed")]
+    LocalUnprotectFailed,
+
+    #[error("local storage I/O error: {0}")]
+    Io(String),
 }
 
 /// Protects sensitive bytes using the current Windows user/machine DPAPI context.
@@ -135,6 +150,174 @@ pub fn dpapi_protect(_plaintext: &[u8]) -> Result<Vec<u8>, StorageError> {
 #[cfg(not(windows))]
 pub fn dpapi_unprotect(_ciphertext: &[u8]) -> Result<Zeroizing<Vec<u8>>, StorageError> {
     Err(StorageError::UnsupportedPlatform)
+}
+
+const LOCAL_SECRET_MAGIC: &[u8; 4] = b"ZPLC";
+const LOCAL_SECRET_NONCE_LEN: usize = 12;
+const LOCAL_SECRET_INFO: &[u8] = b"zeropulse-local-secret-v1";
+
+/// Writes sensitive bytes to `path`, creating parent directories and enforcing
+/// `0600` permissions on Unix platforms.
+pub fn write_secret_file(path: &Path, data: &[u8]) -> Result<(), StorageError> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| StorageError::Io(e.to_string()))?;
+    }
+
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)
+            .map_err(|e| StorageError::Io(e.to_string()))?;
+        file.write_all(data)
+            .map_err(|e| StorageError::Io(e.to_string()))?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+            .map_err(|e| StorageError::Io(e.to_string()))?;
+    }
+
+    #[cfg(not(unix))]
+    {
+        fs::write(path, data).map_err(|e| StorageError::Io(e.to_string()))?;
+    }
+
+    Ok(())
+}
+
+/// Encrypts `plaintext` with `ChaCha20-Poly1305` using a key derived via HKDF-SHA256
+/// from `master_key` and optional machine-binding context.
+pub fn protect_local_secret_with_key(
+    plaintext: &[u8],
+    master_key: &[u8; 32],
+    machine_context: &[u8],
+) -> Result<Vec<u8>, StorageError> {
+    let hk = Hkdf::<Sha256>::new(Some(machine_context), master_key);
+    let mut derived = Zeroizing::new([0u8; 32]);
+    hk.expand(LOCAL_SECRET_INFO, &mut *derived)
+        .map_err(|_| StorageError::LocalProtectFailed)?;
+
+    let cipher =
+        ChaCha20Poly1305::new_from_slice(&*derived).map_err(|_| StorageError::LocalProtectFailed)?;
+    let mut nonce_bytes = [0u8; LOCAL_SECRET_NONCE_LEN];
+    OsRng.fill_bytes(&mut nonce_bytes);
+    let nonce = Nonce::from_slice(&nonce_bytes);
+
+    let ciphertext = cipher
+        .encrypt(nonce, plaintext)
+        .map_err(|_| StorageError::LocalProtectFailed)?;
+
+    let mut out = Vec::with_capacity(LOCAL_SECRET_MAGIC.len() + LOCAL_SECRET_NONCE_LEN + ciphertext.len());
+    out.extend_from_slice(LOCAL_SECRET_MAGIC);
+    out.extend_from_slice(&nonce_bytes);
+    out.extend_from_slice(&ciphertext);
+    Ok(out)
+}
+
+/// Decrypts bytes produced by `protect_local_secret_with_key`.
+pub fn unprotect_local_secret_with_key(
+    blob: &[u8],
+    master_key: &[u8; 32],
+    machine_context: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, StorageError> {
+    let min_len = LOCAL_SECRET_MAGIC.len() + LOCAL_SECRET_NONCE_LEN + 16;
+    if blob.len() < min_len || &blob[..LOCAL_SECRET_MAGIC.len()] != LOCAL_SECRET_MAGIC {
+        return Err(StorageError::LocalUnprotectFailed);
+    }
+
+    let nonce_start = LOCAL_SECRET_MAGIC.len();
+    let ct_start = nonce_start + LOCAL_SECRET_NONCE_LEN;
+    let nonce = Nonce::from_slice(&blob[nonce_start..ct_start]);
+    let ciphertext = &blob[ct_start..];
+
+    let hk = Hkdf::<Sha256>::new(Some(machine_context), master_key);
+    let mut derived = Zeroizing::new([0u8; 32]);
+    hk.expand(LOCAL_SECRET_INFO, &mut *derived)
+        .map_err(|_| StorageError::LocalUnprotectFailed)?;
+
+    let cipher = ChaCha20Poly1305::new_from_slice(&*derived)
+        .map_err(|_| StorageError::LocalUnprotectFailed)?;
+    let plaintext = cipher
+        .decrypt(nonce, ciphertext)
+        .map_err(|_| StorageError::LocalUnprotectFailed)?;
+    Ok(Zeroizing::new(plaintext))
+}
+
+#[cfg(not(windows))]
+fn linux_master_key_path() -> std::path::PathBuf {
+    if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
+        if !xdg.is_empty() {
+            return std::path::PathBuf::from(xdg).join("zeropulse").join("local.key");
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.is_empty() {
+            return std::path::PathBuf::from(home)
+                .join(".local")
+                .join("share")
+                .join("zeropulse")
+                .join("local.key");
+        }
+    }
+    std::env::temp_dir().join("zeropulse").join("local.key")
+}
+
+#[cfg(not(windows))]
+fn load_or_create_linux_master_key() -> Result<Zeroizing<[u8; 32]>, StorageError> {
+    let path = linux_master_key_path();
+    if let Ok(bytes) = fs::read(&path) {
+        if bytes.len() == 32 {
+            let mut key = Zeroizing::new([0u8; 32]);
+            key.copy_from_slice(&bytes);
+            return Ok(key);
+        }
+    }
+
+    let mut key = Zeroizing::new([0u8; 32]);
+    OsRng.fill_bytes(&mut *key);
+    write_secret_file(&path, &*key)?;
+    Ok(key)
+}
+
+#[cfg(not(windows))]
+fn read_machine_context() -> Vec<u8> {
+    fs::read("/etc/machine-id")
+        .or_else(|_| fs::read("/var/lib/dbus/machine-id"))
+        .unwrap_or_default()
+}
+
+/// Protects sensitive bytes using the platform's native local secret backend:
+/// DPAPI on Windows, and `ChaCha20-Poly1305` + HKDF-SHA256 (`0600` master key
+/// bound to `/etc/machine-id`) on Linux/Unix.
+pub fn protect_local_secret(plaintext: &[u8]) -> Result<Vec<u8>, StorageError> {
+    #[cfg(windows)]
+    {
+        dpapi_protect(plaintext)
+    }
+    #[cfg(not(windows))]
+    {
+        let master_key = load_or_create_linux_master_key()?;
+        let machine_ctx = read_machine_context();
+        protect_local_secret_with_key(plaintext, &master_key, &machine_ctx)
+    }
+}
+
+/// Unprotects bytes previously sealed with `protect_local_secret`.
+pub fn unprotect_local_secret(ciphertext: &[u8]) -> Result<Zeroizing<Vec<u8>>, StorageError> {
+    #[cfg(windows)]
+    {
+        dpapi_unprotect(ciphertext)
+    }
+    #[cfg(not(windows))]
+    {
+        let master_key = load_or_create_linux_master_key()?;
+        let machine_ctx = read_machine_context();
+        unprotect_local_secret_with_key(ciphertext, &master_key, &machine_ctx)
+    }
 }
 
 /// Hashes an unattended-access password using Argon2id with a random salt.

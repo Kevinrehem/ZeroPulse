@@ -1,4 +1,0 @@
-Imports of AnyDesk (1).exe
-==========================
-
-This file imports nothing. That is normal for a resource-only DLL, for a managed assembly built for modern .NET, and for some packed binaries whose import table is rebuilt at run time.

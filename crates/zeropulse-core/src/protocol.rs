@@ -18,6 +18,9 @@ pub const HEADER_SIZE: usize = 10;
 /// Maximum allowed frame payload size (16 MiB) to prevent memory exhaustion.
 pub const MAX_FRAME_SIZE: usize = 16 * 1024 * 1024;
 
+/// Maximum allowed clipboard payload size (4 MiB) for text or RGBA image data.
+pub const MAX_CLIPBOARD_BYTES: usize = 4 * 1024 * 1024;
+
 /// Errors returned during frame decoding or message serialization.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ProtocolError {
@@ -53,6 +56,7 @@ pub enum MessageType {
     Input = 0x11,
     Clipboard = 0x12,
     FileTransfer = 0x13,
+    ClipboardImage = 0x14,
     MediaVideo = 0x20,
     MediaAudio = 0x21,
     KeepAlive = 0x30,
@@ -69,6 +73,7 @@ impl TryFrom<u8> for MessageType {
             0x11 => Ok(Self::Input),
             0x12 => Ok(Self::Clipboard),
             0x13 => Ok(Self::FileTransfer),
+            0x14 => Ok(Self::ClipboardImage),
             0x20 => Ok(Self::MediaVideo),
             0x21 => Ok(Self::MediaAudio),
             0x30 => Ok(Self::KeepAlive),
@@ -163,6 +168,9 @@ pub enum ControlMessage {
     Pong { timestamp_ms: u64 },
     PermissionUpdate { bitmask: u32 },
     Disconnect { reason_code: u16 },
+    MonitorSwitch { monitor_index: u32 },
+    MonitorCount { count: u32 },
+    SendSas,
 }
 
 /// Remote input events (mouse and keyboard).
@@ -174,10 +182,18 @@ pub enum InputEvent {
     Key { scan_code: u32, pressed: bool },
 }
 
-/// Clipboard synchronization message.
+/// Clipboard synchronization message (UTF-8 text).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClipboardMessage {
     pub utf8_text: String,
+}
+
+/// Clipboard synchronization message (RGBA8 image).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClipboardImageMessage {
+    pub width: u32,
+    pub height: u32,
+    pub rgba_bytes: Vec<u8>,
 }
 
 /// File transfer chunk message.
@@ -205,6 +221,7 @@ pub enum ProtocolMessage {
     Control(ControlMessage),
     Input(InputEvent),
     Clipboard(ClipboardMessage),
+    ClipboardImage(ClipboardImageMessage),
     FileTransfer(FileTransferMessage),
     MediaVideo(MediaPacket),
     MediaAudio(MediaPacket),
@@ -217,7 +234,18 @@ impl ProtocolMessage {
         match self {
             Self::Control(msg) => Frame::new(MessageType::Control, encode_control(msg)),
             Self::Input(ev) => Frame::new(MessageType::Input, encode_input(ev)),
-            Self::Clipboard(cb) => Frame::new(MessageType::Clipboard, cb.utf8_text.as_bytes().to_vec()),
+            Self::Clipboard(cb) => {
+                if cb.utf8_text.len() > MAX_CLIPBOARD_BYTES {
+                    return Err(ProtocolError::FrameTooLarge {
+                        size: cb.utf8_text.len(),
+                        max: MAX_CLIPBOARD_BYTES,
+                    });
+                }
+                Frame::new(MessageType::Clipboard, cb.utf8_text.as_bytes().to_vec())
+            }
+            Self::ClipboardImage(img) => {
+                Frame::new(MessageType::ClipboardImage, encode_clipboard_image(img)?)
+            }
             Self::FileTransfer(ft) => Frame::new(MessageType::FileTransfer, encode_file_transfer(ft)?),
             Self::MediaVideo(pkt) => Frame::new(MessageType::MediaVideo, encode_media(pkt)),
             Self::MediaAudio(pkt) => Frame::new(MessageType::MediaAudio, encode_media(pkt)),
@@ -231,11 +259,20 @@ impl ProtocolMessage {
             MessageType::Control => Ok(Self::Control(decode_control(&frame.payload)?)),
             MessageType::Input => Ok(Self::Input(decode_input(&frame.payload)?)),
             MessageType::Clipboard => {
+                if frame.payload.len() > MAX_CLIPBOARD_BYTES {
+                    return Err(ProtocolError::FrameTooLarge {
+                        size: frame.payload.len(),
+                        max: MAX_CLIPBOARD_BYTES,
+                    });
+                }
                 let text = std::str::from_utf8(&frame.payload)
                     .map_err(|_| ProtocolError::InvalidPayload("clipboard payload is not valid UTF-8"))?;
                 Ok(Self::Clipboard(ClipboardMessage {
                     utf8_text: text.to_owned(),
                 }))
+            }
+            MessageType::ClipboardImage => {
+                Ok(Self::ClipboardImage(decode_clipboard_image(&frame.payload)?))
             }
             MessageType::FileTransfer => Ok(Self::FileTransfer(decode_file_transfer(&frame.payload)?)),
             MessageType::MediaVideo => Ok(Self::MediaVideo(decode_media(&frame.payload)?)),
@@ -272,6 +309,17 @@ fn encode_control(msg: &ControlMessage) -> Vec<u8> {
             buf.push(0x04);
             buf.extend_from_slice(&reason_code.to_be_bytes());
         }
+        ControlMessage::MonitorSwitch { monitor_index } => {
+            buf.push(0x05);
+            buf.extend_from_slice(&monitor_index.to_be_bytes());
+        }
+        ControlMessage::MonitorCount { count } => {
+            buf.push(0x06);
+            buf.extend_from_slice(&count.to_be_bytes());
+        }
+        ControlMessage::SendSas => {
+            buf.push(0x07);
+        }
     }
     buf
 }
@@ -293,8 +341,63 @@ fn decode_control(bytes: &[u8]) -> Result<ControlMessage, ProtocolError> {
         0x04 if rest.len() == 2 => Ok(ControlMessage::Disconnect {
             reason_code: u16::from_be_bytes(rest.try_into().unwrap()),
         }),
+        0x05 if rest.len() == 4 => Ok(ControlMessage::MonitorSwitch {
+            monitor_index: u32::from_be_bytes(rest.try_into().unwrap()),
+        }),
+        0x06 if rest.len() == 4 => Ok(ControlMessage::MonitorCount {
+            count: u32::from_be_bytes(rest.try_into().unwrap()),
+        }),
+        0x07 if rest.is_empty() => Ok(ControlMessage::SendSas),
         _ => Err(ProtocolError::InvalidPayload("invalid control message tag or length")),
     }
+}
+
+fn encode_clipboard_image(img: &ClipboardImageMessage) -> Result<Vec<u8>, ProtocolError> {
+    if img.rgba_bytes.len() > MAX_CLIPBOARD_BYTES {
+        return Err(ProtocolError::FrameTooLarge {
+            size: img.rgba_bytes.len(),
+            max: MAX_CLIPBOARD_BYTES,
+        });
+    }
+    let expected = (img.width as usize)
+        .checked_mul(img.height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or(ProtocolError::InvalidPayload("clipboard image dimensions overflow"))?;
+    if img.rgba_bytes.len() != expected {
+        return Err(ProtocolError::InvalidPayload("clipboard image byte length mismatch"));
+    }
+    let mut buf = Vec::with_capacity(8 + img.rgba_bytes.len());
+    buf.extend_from_slice(&img.width.to_be_bytes());
+    buf.extend_from_slice(&img.height.to_be_bytes());
+    buf.extend_from_slice(&img.rgba_bytes);
+    Ok(buf)
+}
+
+fn decode_clipboard_image(bytes: &[u8]) -> Result<ClipboardImageMessage, ProtocolError> {
+    if bytes.len() < 8 {
+        return Err(ProtocolError::InvalidPayload("clipboard image header too short"));
+    }
+    let width = u32::from_be_bytes(bytes[0..4].try_into().unwrap());
+    let height = u32::from_be_bytes(bytes[4..8].try_into().unwrap());
+    let rgba = &bytes[8..];
+    if rgba.len() > MAX_CLIPBOARD_BYTES {
+        return Err(ProtocolError::FrameTooLarge {
+            size: rgba.len(),
+            max: MAX_CLIPBOARD_BYTES,
+        });
+    }
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or(ProtocolError::InvalidPayload("clipboard image dimensions overflow"))?;
+    if rgba.len() != expected {
+        return Err(ProtocolError::InvalidPayload("clipboard image byte length mismatch"));
+    }
+    Ok(ClipboardImageMessage {
+        width,
+        height,
+        rgba_bytes: rgba.to_vec(),
+    })
 }
 
 fn encode_input(ev: &InputEvent) -> Vec<u8> {

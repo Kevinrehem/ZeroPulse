@@ -2,7 +2,7 @@
 id: "zeropulse-desktop-app"
 title: "ZeroPulse Portable Desktop Application"
 version: "0.1.0"
-status: "draft"
+status: "active"
 owners:
   - "@user"
 scope:
@@ -33,7 +33,7 @@ Especifica o aplicativo desktop portátil (`zeropulse.exe`) responsável pela in
 ## Non-Functional Requirements
 
 - **[RNF-01]** Sem limite de tempo de sessão.
-- **[RNF-02]** Limite de tamanho em payloads de clipboard e sanitização obrigatória em file transfer.
+- **[RNF-02]** Limite de tamanho em payloads de clipboard (`MAX_CLIPBOARD_BYTES` = 4 MiB) e sanitização obrigatória em file transfer (`path_guard`).
 
 ## Out of Scope
 
@@ -43,4 +43,4 @@ Especifica o aplicativo desktop portátil (`zeropulse.exe`) responsável pela in
 
 | Version | Date | Author | Summary |
 |---------|------|--------|---------|
-| 0.1.0 | 2026-12-07 | @user | Initial draft for phase-04-zeropulse-desktop-app |
+| 0.1.0 | 2026-12-07 | @user | Consolidated from `phase-04-zeropulse-desktop-app` |

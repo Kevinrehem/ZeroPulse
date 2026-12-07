@@ -1,0 +1,48 @@
+[package]
+name = "zeropulse-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "zeropulse"
+path = "src/main.rs"
+
+[dependencies]
+zeropulse-core = { workspace = true }
+zeropulse-net = { workspace = true }
+zeropulse-capture = { workspace = true }
+zeropulse-codec = { workspace = true }
+zeropulse-audio = { workspace = true }
+
+eframe = { workspace = true }
+wgpu = { workspace = true }
+arboard = { workspace = true }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+sha2 = { workspace = true }
+rand_core = { workspace = true }
+zeroize = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+eframe = { workspace = true, features = ["x11", "wayland"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-service = { workspace = true }
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Pipes",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }

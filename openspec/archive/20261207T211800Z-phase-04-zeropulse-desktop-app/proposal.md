@@ -10,7 +10,7 @@
 
 ## Summary
 
-Implementar o aplicativo desktop portátil único (`zeropulse.exe`) em `crates/zeropulse-app/` utilizando **egui (`eframe` + `wgpu`)** ou **Slint** para a interface gráfica e renderização GPU direta de vídeo a 60+ FPS. Inclui o fluxo completo de suporte ad-hoc (exibição de ID/código temporário, tela de aceite com permissões granulares), controle remoto de mouse/teclado (incluindo atalhos globais), sincronização de clipboard (texto/imagens), transferência de arquivos (drag & drop com `path_guard`) e seleção granular de áudio por aplicativo.
+Implementar o aplicativo desktop portátil único (`zeropulse.exe`) em `crates/zeropulse-app/` utilizando **egui (`eframe` + `wgpu`)** para a interface gráfica e renderização GPU direta de vídeo a 60+ FPS. Inclui o fluxo completo de suporte ad-hoc (exibição de ID/código temporário, tela de aceite com permissões granulares), controle remoto de mouse/teclado (incluindo atalhos globais), sincronização de clipboard (texto/imagens via `arboard`), transferência de arquivos (drag & drop com `path_guard`) e seleção granular de áudio por aplicativo.
 
 ## Motivation
 
@@ -41,7 +41,7 @@ No modo Cliente em sessão ativa, os frames decodificados por `zeropulse-codec` 
 | File | Change Type | Notes |
 |------|-------------|-------|
 | `Cargo.toml` | Modify | Adicionar `crates/zeropulse-app` ao workspace |
-| `crates/zeropulse-app/Cargo.toml` | Create | Dependências (`eframe`/`wgpu` ou `slint`, `windows-rs`, `arboard`/`clipboard`) |
+| `crates/zeropulse-app/Cargo.toml` | Create | Dependências (`eframe`, `wgpu`, `windows-rs`, `arboard`) |
 | `crates/zeropulse-app/src/main.rs` | Create | Entrypoint do aplicativo portátil |
 | `crates/zeropulse-app/src/ui/` | Create | Telas de conexão, aceite granular, controle de áudio e viewport GPU |
 | `crates/zeropulse-app/src/input.rs` | Create | Captura e injeção de mouse/teclado Win32 (`SendInput`) |
@@ -79,6 +79,8 @@ No modo Cliente em sessão ativa, os frames decodificados por `zeropulse-codec` 
 | TP-01 | Mapeamento de coordenadas de mouse e scancodes de teclado | Unit | Coordenadas normalizadas e teclas traduzidas corretamente |
 | TP-02 | Envio e recebimento de arquivo válido em diretório temporário | Integration | Arquivo gravado com hash idêntico |
 | TP-03 | Aplicação do bitmask de permissões na UI/Controller do Host | Unit | Flags refletem exatamente a escolha do usuário |
+| TP-04 | Seleção granular e mute de áudio por aplicativo (`zeropulse-audio`) | Unit / Integration | Apenas os aplicativos selecionados transmitem áudio na sessão |
+| TP-05 | Comando de troca de monitor durante sessão ativa | Unit / Integration | Stream alterna para o índice de monitor solicitado sem encerrar a sessão |
 
 ### Edge Case & Failure Mode Tests
 | Test ID | Scenario | Test Type | Expected Result |
@@ -106,5 +108,5 @@ No modo Cliente em sessão ativa, os frames decodificados por `zeropulse-codec` 
 
 ## References
 
-- [phase-01-zeropulse-workspace-core/proposal.md](file:///D:/Projects/AnimeDesk/openspec/changes/phase-01-zeropulse-workspace-core/proposal.md)
-- [phase-03-zeropulse-media-audio/proposal.md](file:///D:/Projects/AnimeDesk/openspec/changes/phase-03-zeropulse-media-audio/proposal.md)
+- [phase-01-zeropulse-workspace-core/proposal.md](file:///D:/Projects/ZeroPulse/openspec/changes/phase-01-zeropulse-workspace-core/proposal.md)
+- [phase-03-zeropulse-media-audio/proposal.md](file:///D:/Projects/ZeroPulse/openspec/changes/phase-03-zeropulse-media-audio/proposal.md)

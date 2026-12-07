@@ -348,6 +348,14 @@ impl AudioBackend for WasapiAudioBackend {
 pub struct WasapiAudioBackend;
 
 #[cfg(not(windows))]
+impl WasapiAudioBackend {
+    /// Returns [`AudioError::UnsupportedPlatform`] on non-Windows targets.
+    pub fn new() -> Result<Self, AudioError> {
+        Err(AudioError::UnsupportedPlatform)
+    }
+}
+
+#[cfg(not(windows))]
 impl AudioBackend for WasapiAudioBackend {
     fn start_process_loopback(&mut self, _pid: u32) -> Result<(), AudioBackendError> {
         Err(AudioBackendError::ProcessLoopbackUnsupported(

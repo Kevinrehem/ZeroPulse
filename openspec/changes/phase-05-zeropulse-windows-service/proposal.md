@@ -91,6 +91,7 @@ Um canal IPC via Windows Named Pipe (`\\.\pipe\ZeroPulseService`) com ACL restri
 | TE-01 | Múltiplas senhas inválidas no modo não-assistido | Integration | `AuthRateLimiter` bloqueia tentativas |
 | TE-02 | Chave `Ed25519` não listada nos peers confiáveis tenta acesso não-assistido | Integration | Conexão rejeitada |
 | TE-03 | Mensagem malformada/oversized enviada no Named Pipe | Unit / Integration | Rejeitada sem panic ou crash do serviço |
+| TE-04 | Processo sem privilégios tenta escrita/administração no Named Pipe `\\.\pipe\ZeroPulseService` | Integration | Acesso negado pelo DACL/SDDL (`ERROR_ACCESS_DENIED` / verificação SDDL) |
 
 ### Test Commands
 - **Run tests:** `cargo test --workspace`
@@ -111,5 +112,5 @@ Um canal IPC via Windows Named Pipe (`\\.\pipe\ZeroPulseService`) com ACL restri
 
 ## References
 
-- [phase-01-zeropulse-workspace-core/proposal.md](file:///D:/Projects/AnimeDesk/openspec/changes/phase-01-zeropulse-workspace-core/proposal.md)
-- [phase-04-zeropulse-desktop-app/proposal.md](file:///D:/Projects/AnimeDesk/openspec/changes/phase-04-zeropulse-desktop-app/proposal.md)
+- [phase-01-zeropulse-workspace-core/proposal.md](file:///D:/Projects/ZeroPulse/openspec/changes/phase-01-zeropulse-workspace-core/proposal.md)
+- [zeropulse-desktop-app.md](file:///D:/Projects/ZeroPulse/openspec/specs/zeropulse-desktop-app.md)

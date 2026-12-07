@@ -7,6 +7,7 @@ members = [
     "crates/zeropulse-capture",
     "crates/zeropulse-codec",
     "crates/zeropulse-audio",
+    "crates/zeropulse-app",
 ]
 
 [workspace.package]
@@ -18,6 +19,9 @@ authors = ["ZeroPulse Contributors"]
 [workspace.dependencies]
 zeropulse-core = { path = "crates/zeropulse-core" }
 zeropulse-net = { path = "crates/zeropulse-net" }
+zeropulse-capture = { path = "crates/zeropulse-capture" }
+zeropulse-codec = { path = "crates/zeropulse-codec" }
+zeropulse-audio = { path = "crates/zeropulse-audio" }
 
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 x25519-dalek = { version = "2", features = ["static_secrets"] }
@@ -42,3 +46,7 @@ windows = "0.59"
 windows-core = "0.59"
 openh264 = "0.6"
 audiopus = "0.2"
+eframe = { version = "0.29", default-features = false, features = ["wgpu", "default_fonts"] }
+wgpu = "22"
+arboard = "3.4"
+windows-service = "0.7"

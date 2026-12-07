@@ -74,10 +74,15 @@ impl SessionPermissions {
     pub fn validate_message(self, msg: &ProtocolMessage) -> Result<(), PermissionError> {
         match msg {
             ProtocolMessage::Input(_) => self.require(Permission::ControlInput),
-            ProtocolMessage::Clipboard(_) => self.require(Permission::Clipboard),
+            ProtocolMessage::Clipboard(_) | ProtocolMessage::ClipboardImage(_) => {
+                self.require(Permission::Clipboard)
+            }
             ProtocolMessage::FileTransfer(_) => self.require(Permission::FileTransfer),
             ProtocolMessage::MediaVideo(_) => self.require(Permission::ViewScreen),
             ProtocolMessage::MediaAudio(_) => self.require(Permission::Audio),
+            ProtocolMessage::Control(crate::protocol::ControlMessage::SendSas) => {
+                self.require(Permission::ControlInput)
+            }
             ProtocolMessage::Control(_) | ProtocolMessage::KeepAlive => Ok(()),
         }
     }
