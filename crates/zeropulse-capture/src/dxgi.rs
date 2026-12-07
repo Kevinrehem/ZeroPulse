@@ -1,3 +1,4 @@
+#[cfg(windows)]
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use zeropulse_core::{
@@ -147,6 +148,7 @@ impl<D: FrameDuplicator> ScreenCapture for CaptureSession<D> {
     }
 }
 
+#[cfg(windows)]
 fn current_timestamp_us() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
