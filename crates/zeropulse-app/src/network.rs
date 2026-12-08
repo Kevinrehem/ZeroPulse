@@ -21,6 +21,8 @@ use zeropulse_net::{
     RelayClient, SignalingClient, SignalingMessage, TransportMode,
 };
 
+#[cfg(windows)]
+use crate::input::{GatedInputHandler, Win32InputInjector};
 use crate::session::AppConfig;
 
 const MAX_UDP_CHUNK_PAYLOAD: usize = 1200;
@@ -643,6 +645,8 @@ fn run_active_session_loop(
 ) {
     let mut next_msg_id: u32 = 1;
     let mut reassembler = ChunkReassembler::default();
+    let mut last_keyframe = Instant::now();
+    let mut last_capture = Instant::now();
 
     let mut host_capture = if role == HandshakeRole::Responder {
         let count = enumerate_monitors().map(|m| m.len()).unwrap_or(1).max(1) as u32;
@@ -653,6 +657,18 @@ fn run_active_session_loop(
             &ProtocolMessage::Control(ControlMessage::MonitorCount { count }),
         );
         init_host_capture(permissions)
+    } else {
+        None
+    };
+
+    #[cfg(windows)]
+    let mut host_input = if role == HandshakeRole::Responder {
+        let (w, h) = enumerate_monitors()
+            .ok()
+            .and_then(|m| m.into_iter().next())
+            .map(|m| (m.width, m.height))
+            .unwrap_or((1920, 1080));
+        Some(GatedInputHandler::new(Win32InputInjector, true, w, h))
     } else {
         None
     };
@@ -690,11 +706,9 @@ fn run_active_session_loop(
             }
         }
 
-        let mut drained = 0;
-        while drained < 16 {
+        loop {
             match transport.recv_bytes() {
                 Ok(Some(packet)) => {
-                    drained += 1;
                     if let Some(assembled) = reassembler.push(&packet) {
                         if let Some(msg) = decrypt_e2ee_protocol(cipher, &assembled) {
                             match msg {
@@ -719,6 +733,20 @@ fn run_active_session_loop(
                                         enc.force_keyframe();
                                     }
                                 }
+                                ProtocolMessage::Control(ControlMessage::SendSas) => {
+                                    #[cfg(windows)]
+                                    if permissions.has(Permission::ControlInput) {
+                                        let _ = crate::service::trigger_sas();
+                                    }
+                                }
+                                ProtocolMessage::Input(ev) => {
+                                    #[cfg(windows)]
+                                    if let Some(handler) = &mut host_input {
+                                        let _ = handler.handle_event(permissions, &ev);
+                                    }
+                                    #[cfg(not(windows))]
+                                    let _ = ev;
+                                }
                                 ProtocolMessage::MediaVideo(pkt) => {
                                     if let Some(dec) = client_decoder.as_mut() {
                                         if let Ok(Some(frame)) =
@@ -739,19 +767,30 @@ fn run_active_session_loop(
         }
 
         if let Some((cap, enc)) = host_capture.as_mut() {
-            if let Ok(Some(frame)) = cap.capture_frame(16) {
-                if let Ok(chunk) = enc.encode(&frame) {
-                    let pkt = ProtocolMessage::MediaVideo(MediaPacket {
-                        sequence: chunk.sequence,
-                        timestamp_us: chunk.timestamp_us,
-                        keyframe: chunk.keyframe,
-                        data: chunk.data,
-                    });
-                    let _ = send_e2ee_protocol(transport, cipher, &mut next_msg_id, &pkt);
+            if last_capture.elapsed() >= Duration::from_millis(33) {
+                last_capture = Instant::now();
+                if last_keyframe.elapsed() >= Duration::from_secs(2) {
+                    enc.force_keyframe();
+                    last_keyframe = Instant::now();
                 }
+                if let Ok(Some(frame)) = cap.capture_frame(16) {
+                    if let Ok(chunk) = enc.encode(&frame) {
+                        if !chunk.data.is_empty() {
+                            let pkt = ProtocolMessage::MediaVideo(MediaPacket {
+                                sequence: chunk.sequence,
+                                timestamp_us: chunk.timestamp_us,
+                                keyframe: chunk.keyframe,
+                                data: chunk.data,
+                            });
+                            let _ = send_e2ee_protocol(transport, cipher, &mut next_msg_id, &pkt);
+                        }
+                    }
+                }
+            } else {
+                std::thread::sleep(Duration::from_millis(2));
             }
         } else {
-            std::thread::sleep(Duration::from_millis(8));
+            std::thread::sleep(Duration::from_millis(2));
         }
     }
 }
@@ -764,7 +803,7 @@ fn init_host_capture(
     }
     let dup = DxgiDuplicator::new(0).ok()?;
     let cap = CaptureSession::new(dup, permissions, CaptureConfig::default()).ok()?;
-    let enc = OpenH264Encoder::new(2_500_000).ok()?;
+    let enc = OpenH264Encoder::new(1_200_000).ok()?;
     Some((cap, enc))
 }
 
@@ -794,6 +833,9 @@ fn send_e2ee_protocol(
         packet.extend_from_slice(&total.to_be_bytes());
         packet.extend_from_slice(chunk);
         transport.send_bytes(&packet).map_err(|e| e.to_string())?;
+        if total > 1 {
+            std::thread::sleep(Duration::from_micros(250));
+        }
     }
     Ok(())
 }
@@ -804,9 +846,15 @@ fn decrypt_e2ee_protocol(cipher: &mut SessionCipher, encrypted: &[u8]) -> Option
     ProtocolMessage::from_frame(&frame).ok()
 }
 
+struct InflightChunks {
+    total: u16,
+    created_at: Instant,
+    parts: Vec<Option<Vec<u8>>>,
+}
+
 #[derive(Default)]
 struct ChunkReassembler {
-    inflight: HashMap<u32, (u16, Vec<Option<Vec<u8>>>)>,
+    inflight: HashMap<u32, InflightChunks>,
 }
 
 impl ChunkReassembler {
@@ -825,22 +873,25 @@ impl ChunkReassembler {
             return Some(payload);
         }
 
-        if self.inflight.len() > 64 {
-            self.inflight.clear();
+        let now = Instant::now();
+        if self.inflight.len() > 32 {
+            self.inflight
+                .retain(|_, v| now.duration_since(v.created_at) < Duration::from_millis(300));
         }
 
-        let entry = self
-            .inflight
-            .entry(msg_id)
-            .or_insert_with(|| (total, vec![None; total as usize]));
-        if entry.0 != total || entry.1.len() != total as usize {
+        let entry = self.inflight.entry(msg_id).or_insert_with(|| InflightChunks {
+            total,
+            created_at: now,
+            parts: vec![None; total as usize],
+        });
+        if entry.total != total || entry.parts.len() != total as usize {
             return None;
         }
-        entry.1[idx] = Some(payload);
-        if entry.1.iter().all(|c| c.is_some()) {
-            let (_, parts) = self.inflight.remove(&msg_id)?;
+        entry.parts[idx] = Some(payload);
+        if entry.parts.iter().all(|c| c.is_some()) {
+            let done = self.inflight.remove(&msg_id)?;
             let mut full = Vec::new();
-            for part in parts.into_iter().flatten() {
+            for part in done.parts.into_iter().flatten() {
                 full.extend_from_slice(&part);
             }
             return Some(full);
