@@ -7,9 +7,11 @@ use zeropulse_app::network::{NetCommand, NetEvent, NetworkWorker};
 use zeropulse_app::session::{
     format_numeric_device_id, normalize_peer_id, AppConfig, SessionController,
 };
+use zeropulse_codec::{OpenH264Decoder, OpenH264Encoder};
 use zeropulse_core::{
-    DeviceIdentity, EphemeralHandshake, Frame, HandshakeMessage, HandshakeRole, MessageType,
-    SessionMode, SessionState, Transport,
+    CapturedFrame, ControlMessage, DeviceIdentity, EphemeralHandshake, Frame, HandshakeMessage,
+    HandshakeRole, MessageType, ProtocolMessage, SessionMode, SessionState, Transport,
+    VideoEncoder,
 };
 use zeropulse_net::{validate_peer_id, NetworkTransport, TransportMode};
 
@@ -144,4 +146,58 @@ fn direct_p2p_network_transport_e2ee_handshake() {
     let mut cipher_b = t_b.join().expect("join b");
     let pt = cipher_b.decrypt(b"aad", &ct).expect("decrypt");
     assert_eq!(pt, b"hello-zeropulse");
+}
+
+#[test]
+fn openh264_encode_decode_roundtrip() {
+    let mut encoder = OpenH264Encoder::new(1_000_000).expect("encoder");
+    let mut decoder = OpenH264Decoder::new().expect("decoder");
+
+    let width = 64u32;
+    let height = 64u32;
+    let mut data = vec![0u8; (width * height * 4) as usize];
+    for px in data.chunks_exact_mut(4) {
+        px[0] = 40;
+        px[1] = 120;
+        px[2] = 200;
+        px[3] = 255;
+    }
+
+    let frame = CapturedFrame {
+        width,
+        height,
+        stride: width * 4,
+        timestamp_us: 1000,
+        data,
+    };
+    let chunk = encoder.encode(&frame).expect("encode");
+    assert!(!chunk.data.is_empty());
+
+    let decoded = decoder
+        .decode_packet(&chunk.data, chunk.timestamp_us)
+        .expect("decode");
+    let decoded_frame = decoded.expect("expected decoded frame");
+    assert_eq!(decoded_frame.width, width);
+    assert_eq!(decoded_frame.height, height);
+}
+
+#[test]
+fn protocol_monitor_count_and_disconnect_frame_roundtrip() {
+    let msg = ProtocolMessage::Control(ControlMessage::MonitorCount { count: 3 });
+    let encoded = msg.to_frame().expect("to_frame").encode().expect("encode");
+    let decoded = ProtocolMessage::from_frame(&Frame::decode(&encoded).expect("decode"))
+        .expect("from_frame");
+    assert!(matches!(
+        decoded,
+        ProtocolMessage::Control(ControlMessage::MonitorCount { count: 3 })
+    ));
+
+    let disc = ProtocolMessage::Control(ControlMessage::Disconnect { reason_code: 0 });
+    let disc_bytes = disc.to_frame().expect("to_frame").encode().expect("encode");
+    let disc_dec = ProtocolMessage::from_frame(&Frame::decode(&disc_bytes).expect("decode"))
+        .expect("from_frame");
+    assert!(matches!(
+        disc_dec,
+        ProtocolMessage::Control(ControlMessage::Disconnect { reason_code: 0 })
+    ));
 }

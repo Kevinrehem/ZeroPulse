@@ -23,22 +23,22 @@ pub fn render_home(
 ) -> HomeAction {
     let mut action = HomeAction::None;
 
-    ui.heading("ZeroPulse Portable Remote Desktop");
+    ui.heading("ZeroPulse — Acesso Remoto Portátil");
     ui.add_space(8.0);
 
     ui.group(|ui| {
-        ui.label("This Device (Ad-Hoc Host)");
+        ui.label("Este Dispositivo (Host Ad-Hoc)");
         ui.horizontal(|ui| {
-            ui.label("Device ID:");
+            ui.label("ID do Dispositivo:");
             ui.monospace(device_id_hex);
-            if ui.button("Copy").clicked() {
+            if ui.button("Copiar").clicked() {
                 ui.ctx().copy_text(device_id_hex.to_owned());
             }
         });
         ui.horizontal(|ui| {
-            ui.label("Temporary Code:");
+            ui.label("Código Temporário:");
             ui.monospace(adhoc_code);
-            if ui.button("New Code").clicked() {
+            if ui.button("Novo Código").clicked() {
                 action = HomeAction::RegenerateCode;
             }
         });
@@ -47,20 +47,20 @@ pub fn render_home(
     ui.add_space(10.0);
 
     ui.group(|ui| {
-        ui.label("Connect to Remote Peer (Client)");
+        ui.label("Conectar a um Dispositivo Remoto (Cliente)");
         ui.horizontal(|ui| {
-            ui.label("Peer ID:");
+            ui.label("ID Remoto:");
             ui.text_edit_singleline(remote_peer_id);
         });
         ui.horizontal(|ui| {
-            ui.label("Ad-Hoc Code:");
+            ui.label("Código Ad-Hoc:");
             ui.text_edit_singleline(remote_code);
         });
         ui.horizontal(|ui| {
-            if ui.button("Connect").clicked() {
+            if ui.button("Conectar").clicked() {
                 action = HomeAction::ConnectToPeer;
             }
-            if ui.button("Preview Host Consent Modal").clicked() {
+            if ui.button("Simular Pedido de Acesso").clicked() {
                 action = HomeAction::SimulateIncomingRequest;
             }
         });
@@ -68,18 +68,18 @@ pub fn render_home(
 
     ui.add_space(10.0);
 
-    egui::CollapsingHeader::new("Signaling & Relay Server")
+    egui::CollapsingHeader::new("Servidor de Sinalização & Relay")
         .default_open(false)
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label("Signaling URL:");
+                ui.label("URL de Sinalização:");
                 ui.text_edit_singleline(&mut config.signaling_url);
             });
             ui.horizontal(|ui| {
-                ui.label("Relay Address:");
+                ui.label("Endereço Relay:");
                 ui.text_edit_singleline(&mut config.relay_addr);
             });
-            if ui.button("Save & Reconnect").clicked() {
+            if ui.button("Salvar e Reconectar").clicked() {
                 action = HomeAction::SaveAndReconnect;
             }
         });

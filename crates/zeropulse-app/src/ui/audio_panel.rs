@@ -11,19 +11,19 @@ pub fn render_audio_panel<B: AudioBackend>(
 ) {
     ui.group(|ui| {
         ui.horizontal(|ui| {
-            ui.heading("Audio Applications");
+            ui.heading("Aplicativos de Áudio");
             let mut muted = audio.is_muted();
-            if ui.checkbox(&mut muted, "Mute").changed() {
+            if ui.checkbox(&mut muted, "Silenciar").changed() {
                 audio.set_muted(muted);
             }
-            if ui.button("Refresh").clicked() {
+            if ui.button("Atualizar").clicked() {
                 let _ = audio.refresh_processes();
             }
         });
 
         let processes = audio.known_processes().to_vec();
         if processes.is_empty() {
-            ui.label("No active per-app audio sessions detected (global loopback fallback).");
+            ui.label("Nenhuma sessão de áudio por aplicativo detectada (usando loopback global).");
             return;
         }
 

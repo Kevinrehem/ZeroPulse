@@ -38,7 +38,7 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_inner_size([980.0, 740.0])
-            .with_title("ZeroPulse — Portable Remote Desktop"),
+            .with_title("ZeroPulse — Acesso Remoto Portátil"),
         renderer: eframe::Renderer::Wgpu,
         ..Default::default()
     };

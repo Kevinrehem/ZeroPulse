@@ -18,28 +18,28 @@ pub fn render_service_panel(
     let mut action = ServicePanelAction::None;
 
     ui.group(|ui| {
-        ui.heading("Windows Service & Unattended Access");
+        ui.heading("Serviço do Windows & Acesso Não Assistido");
         ui.horizontal(|ui| {
-            if ui.button("Install Windows Service (UAC)").clicked() {
+            if ui.button("Instalar Serviço Windows (UAC)").clicked() {
                 action = ServicePanelAction::InstallService;
             }
-            if ui.button("Uninstall Service").clicked() {
+            if ui.button("Desinstalar Serviço").clicked() {
                 action = ServicePanelAction::UninstallService;
             }
         });
 
         ui.add_space(6.0);
         if ui
-            .checkbox(unattended_enabled, "Enable Unattended Access (Lock/Logon Screen)")
+            .checkbox(unattended_enabled, "Ativar Acesso Não Assistido (Tela de Bloqueio/Logon)")
             .changed()
         {
             action = ServicePanelAction::ToggleUnattended(*unattended_enabled);
         }
 
         ui.horizontal(|ui| {
-            ui.label("Unattended Password:");
+            ui.label("Senha Não Assistida:");
             ui.add(egui::TextEdit::singleline(password_input).password(true));
-            if ui.button("Save (Argon2id + DPAPI)").clicked() && !password_input.is_empty() {
+            if ui.button("Salvar (Argon2id + DPAPI)").clicked() && !password_input.is_empty() {
                 action = ServicePanelAction::SaveUnattendedPassword(password_input.clone());
                 password_input.clear();
             }

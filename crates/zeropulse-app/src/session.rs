@@ -44,9 +44,9 @@ impl AppConfig {
         let rest = trimmed
             .strip_prefix("ws://")
             .or_else(|| trimmed.strip_prefix("wss://"))
-            .ok_or_else(|| "Signaling URL must start with ws:// or wss://".to_owned())?;
+            .ok_or_else(|| "A URL de sinalização deve começar com ws:// ou wss://".to_owned())?;
         if rest.is_empty() || rest.starts_with('/') {
-            return Err("Signaling URL must include a host".to_owned());
+            return Err("A URL de sinalização precisa informar um host válido".to_owned());
         }
         Ok(())
     }

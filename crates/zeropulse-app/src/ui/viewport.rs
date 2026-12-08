@@ -121,7 +121,7 @@ pub fn render_viewport(
     let mut action = ViewportAction::None;
 
     ui.horizontal(|ui| {
-        ui.label("Session Active");
+        ui.label("Sessão Ativa");
         ui.separator();
         ui.label("Monitor:");
         for idx in 0..monitor_count.max(1) {
@@ -133,7 +133,7 @@ pub fn render_viewport(
             }
         }
         ui.separator();
-        let fs_label = if is_fullscreen { "Exit Fullscreen" } else { "Fullscreen" };
+        let fs_label = if is_fullscreen { "Sair da Tela Cheia" } else { "Tela Cheia" };
         if ui.button(fs_label).clicked() {
             action = ViewportAction::ToggleFullscreen;
         }
@@ -146,7 +146,7 @@ pub fn render_viewport(
         {
             action = ViewportAction::SendSas;
         }
-        if ui.button("Disconnect").clicked() {
+        if ui.button("Desconectar").clicked() {
             action = ViewportAction::Disconnect;
         }
     });
@@ -160,7 +160,7 @@ pub fn render_viewport(
         ui.image((tex_id, display_size)).rect
     } else {
         ui.centered_and_justified(|ui| {
-            ui.label("Waiting for remote video stream (wgpu 60+ FPS)...");
+            ui.label("Aguardando fluxo de vídeo remoto (wgpu 60+ FPS)...");
         })
         .response
         .rect

@@ -1,5 +1,6 @@
-//! Background Tokio networking worker for signaling, ICE/Relay, and E2EE handshake.
+//! Worker de rede em background (Tokio) para signaling, ICE/Relay, handshake E2EE e sessão ativa.
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
@@ -8,9 +9,12 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use tokio::net::{lookup_host, UdpSocket};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
+use zeropulse_capture::{enumerate_monitors, CaptureConfig, CaptureSession, DxgiDuplicator};
+use zeropulse_codec::{OpenH264Decoder, OpenH264Encoder};
 use zeropulse_core::{
-    DeviceIdentity, EphemeralHandshake, Frame, HandshakeMessage, HandshakeRole, MessageType,
-    Transport,
+    CapturedFrame, ControlMessage, DeviceIdentity, EphemeralHandshake, Frame, HandshakeMessage,
+    HandshakeRole, MediaPacket, MessageType, Permission, ProtocolMessage, ScreenCapture,
+    SessionCipher, SessionPermissions, Transport, VideoEncoder,
 };
 use zeropulse_net::{
     discover_reflexive_addr, hex_decode_16, punch_hole, validate_peer_id, NetworkTransport,
@@ -18,6 +22,10 @@ use zeropulse_net::{
 };
 
 use crate::session::AppConfig;
+
+const MAX_UDP_CHUNK_PAYLOAD: usize = 1200;
+const CHUNK_HEADER_LEN: usize = 8;
+const E2EE_AAD: &[u8] = b"zeropulse-e2ee-frame-v1";
 
 #[derive(Debug, Clone)]
 pub enum NetCommand {
@@ -33,16 +41,32 @@ pub enum NetCommand {
     RejectOffer {
         peer_id: String,
     },
+    SessionProtocol(ProtocolMessage),
     Disconnect,
 }
 
 #[derive(Debug, Clone)]
 pub enum NetEvent {
     Connecting(String),
-    Registered { peer_id: String, url: String },
-    IncomingOffer { from: String, code: String },
-    OfferRejected { from: String },
-    SessionEstablished { peer_id: String, mode: String },
+    Registered {
+        peer_id: String,
+        url: String,
+    },
+    IncomingOffer {
+        from: String,
+        code: String,
+    },
+    OfferRejected {
+        from: String,
+    },
+    SessionEstablished {
+        peer_id: String,
+        mode: String,
+        role: HandshakeRole,
+        permissions: SessionPermissions,
+    },
+    VideoFrame(CapturedFrame),
+    RemoteMonitorCount(usize),
     SessionClosed(String),
     Error(String),
 }
@@ -61,12 +85,18 @@ struct AnswerPayload {
 struct PendingSession {
     peer_id: String,
     role: HandshakeRole,
+    permissions: SessionPermissions,
     socket: Option<Arc<UdpSocket>>,
     remote_candidates: Vec<SocketAddr>,
     transport_started: bool,
 }
 
-/// Owns the background Tokio runtime and bridges UI commands/events to `zeropulse-net`.
+enum SessionThreadCmd {
+    Send(ProtocolMessage),
+    Disconnect,
+}
+
+/// Gerencia o runtime Tokio em background e faz a ponte entre a UI e o `zeropulse-net`.
 pub struct NetworkWorker {
     cmd_tx: UnboundedSender<NetCommand>,
     event_rx: Receiver<NetEvent>,
@@ -144,7 +174,7 @@ async fn run_worker_loop(
                 }
                 Err(err) => {
                     let _ = event_tx.send(NetEvent::Error(format!(
-                        "Signaling connect failed: {err}"
+                        "Falha ao conectar no servidor de sinalização: {err}"
                     )));
                     tokio::select! {
                         cmd = cmd_rx.recv() => {
@@ -161,6 +191,7 @@ async fn run_worker_loop(
             };
 
         let mut pending: Option<PendingSession> = None;
+        let mut active_session_tx: Option<Sender<SessionThreadCmd>> = None;
         let mut keepalive = tokio::time::interval(Duration::from_secs(20));
         keepalive.tick().await;
 
@@ -176,18 +207,29 @@ async fn run_worker_loop(
                     match cmd {
                         None => return,
                         Some(NetCommand::Reconnect(new_cfg)) => {
+                            if let Some(tx) = active_session_tx.take() {
+                                let _ = tx.send(SessionThreadCmd::Disconnect);
+                            }
                             config = new_cfg;
                             pending = None;
                             should_reconnect = true;
                         }
+                        Some(NetCommand::SessionProtocol(msg)) => {
+                            if let Some(tx) = &active_session_tx {
+                                let _ = tx.send(SessionThreadCmd::Send(msg));
+                            }
+                        }
                         Some(NetCommand::Disconnect) => {
+                            if let Some(tx) = active_session_tx.take() {
+                                let _ = tx.send(SessionThreadCmd::Disconnect);
+                            }
                             pending = None;
-                            let _ = event_tx.send(NetEvent::SessionClosed("Disconnected.".to_owned()));
+                            let _ = event_tx.send(NetEvent::SessionClosed("Sessão encerrada.".to_owned()));
                         }
                         Some(NetCommand::SendOffer { target_peer_id, adhoc_code }) => {
                             if !validate_peer_id(&target_peer_id) {
                                 let _ = event_tx.send(NetEvent::Error(
-                                    "Invalid Peer ID (must be 4-64 alphanumeric, '-' or '_').".to_owned(),
+                                    "ID do peer inválido (use 4 a 64 caracteres alfanuméricos, '-' ou '_').".to_owned(),
                                 ));
                                 continue;
                             }
@@ -199,12 +241,13 @@ async fn run_worker_loop(
                                 sdp,
                             };
                             if let Err(err) = signaling.send(&msg).await {
-                                let _ = event_tx.send(NetEvent::Error(format!("Failed to send offer: {err}")));
+                                let _ = event_tx.send(NetEvent::Error(format!("Falha ao enviar solicitação: {err}")));
                                 should_reconnect = true;
                             } else {
                                 pending = Some(PendingSession {
                                     peer_id: target_peer_id,
                                     role: HandshakeRole::Initiator,
+                                    permissions: SessionPermissions::empty(),
                                     socket: None,
                                     remote_candidates: Vec::new(),
                                     transport_started: false,
@@ -223,7 +266,7 @@ async fn run_worker_loop(
                                 sdp,
                             };
                             if let Err(err) = signaling.send(&msg).await {
-                                let _ = event_tx.send(NetEvent::Error(format!("Failed to send answer: {err}")));
+                                let _ = event_tx.send(NetEvent::Error(format!("Falha ao enviar resposta: {err}")));
                                 should_reconnect = true;
                                 continue;
                             }
@@ -231,6 +274,7 @@ async fn run_worker_loop(
                             let mut sess = PendingSession {
                                 peer_id: peer_id.clone(),
                                 role: HandshakeRole::Responder,
+                                permissions: SessionPermissions::from_bits_truncate(permissions_bitmask),
                                 socket: None,
                                 remote_candidates: Vec::new(),
                                 transport_started: false,
@@ -268,16 +312,17 @@ async fn run_worker_loop(
                                 &local_peer_id,
                                 &config,
                                 &mut pending,
+                                &mut active_session_tx,
                                 &event_tx,
                             )
                             .await;
                         }
                         Ok(None) => {
-                            let _ = event_tx.send(NetEvent::Error("Signaling connection closed.".to_owned()));
+                            let _ = event_tx.send(NetEvent::Error("Conexão de sinalização encerrada.".to_owned()));
                             should_reconnect = true;
                         }
                         Err(err) => {
-                            let _ = event_tx.send(NetEvent::Error(format!("Signaling error: {err}")));
+                            let _ = event_tx.send(NetEvent::Error(format!("Erro de sinalização: {err}")));
                             should_reconnect = true;
                         }
                     }
@@ -296,6 +341,7 @@ async fn handle_signaling_msg(
     local_peer_id: &str,
     config: &AppConfig,
     pending: &mut Option<PendingSession>,
+    active_session_tx: &mut Option<Sender<SessionThreadCmd>>,
     event_tx: &Sender<NetEvent>,
 ) {
     match msg {
@@ -307,14 +353,14 @@ async fn handle_signaling_msg(
                 });
             } else {
                 let _ = event_tx.send(NetEvent::Error(format!(
-                    "Malformed offer payload from {from}"
+                    "Solicitação malformada recebida de {from}"
                 )));
             }
         }
         SignalingMessage::Answer { from, sdp, .. } => {
             let Ok(answer) = serde_json::from_str::<AnswerPayload>(&sdp) else {
                 let _ = event_tx.send(NetEvent::Error(format!(
-                    "Malformed answer payload from {from}"
+                    "Resposta malformada recebida de {from}"
                 )));
                 return;
             };
@@ -325,13 +371,14 @@ async fn handle_signaling_msg(
             }
             if let Some(sess) = pending.as_mut() {
                 if sess.peer_id == from {
+                    sess.permissions =
+                        SessionPermissions::from_bits_truncate(answer.permissions_bitmask);
                     if let Ok(sock) =
                         begin_ice_discovery(signaling, local_peer_id, &from, &config.relay_addr)
                             .await
                     {
                         sess.socket = Some(sock);
                     }
-                    // Initiator requests relay allocation fallback if hole punch doesn't complete.
                     let _ = signaling
                         .send(&SignalingMessage::RelayTokenRequest {
                             peer_id: local_peer_id.to_owned(),
@@ -353,16 +400,20 @@ async fn handle_signaling_msg(
                                 .await
                         {
                             sess.transport_started = true;
-                            spawn_e2ee_handshake_thread(
+                            let (tx, rx) = mpsc::channel();
+                            *active_session_tx = Some(tx);
+                            spawn_active_session_thread(
                                 TransportMode::DirectP2P {
                                     socket: sock,
                                     peer_addr,
                                 },
-                                "Direct P2P".to_owned(),
+                                "P2P Direto".to_owned(),
                                 runtime.clone(),
                                 Arc::clone(identity),
                                 sess.role,
+                                sess.permissions,
                                 sess.peer_id.clone(),
+                                rx,
                                 event_tx.clone(),
                             );
                         }
@@ -385,8 +436,9 @@ async fn handle_signaling_msg(
                     None => match UdpSocket::bind("0.0.0.0:0").await {
                         Ok(s) => Arc::new(s),
                         Err(e) => {
-                            let _ = event_tx
-                                .send(NetEvent::Error(format!("UDP bind failed: {e}")));
+                            let _ = event_tx.send(NetEvent::Error(format!(
+                                "Falha ao abrir socket UDP: {e}"
+                            )));
                             return;
                         }
                     },
@@ -394,7 +446,7 @@ async fn handle_signaling_msg(
                 let Some(relay_addr) = resolve_relay_addr(&config.relay_addr, relay_port).await
                 else {
                     let _ = event_tx.send(NetEvent::Error(format!(
-                        "Could not resolve relay address '{}'",
+                        "Não foi possível resolver o endereço do relay '{}'",
                         config.relay_addr
                     )));
                     return;
@@ -403,31 +455,36 @@ async fn handle_signaling_msg(
                     (hex_decode_16(&allocation_id), hex_decode_16(&hmac_tag))
                 else {
                     let _ = event_tx.send(NetEvent::Error(
-                        "Invalid relay token encoding from server.".to_owned(),
+                        "Token de relay inválido recebido do servidor.".to_owned(),
                     ));
                     return;
                 };
                 let relay = RelayClient::new(sock, relay_addr, alloc_bytes, tag_bytes);
                 if let Err(err) = relay.register_allocation().await {
-                    let _ = event_tx
-                        .send(NetEvent::Error(format!("Relay registration failed: {err}")));
+                    let _ = event_tx.send(NetEvent::Error(format!(
+                        "Falha ao registrar alocação no relay: {err}"
+                    )));
                     return;
                 }
                 sess.transport_started = true;
-                spawn_e2ee_handshake_thread(
+                let (tx, rx) = mpsc::channel();
+                *active_session_tx = Some(tx);
+                spawn_active_session_thread(
                     TransportMode::Relay(relay),
-                    "UDP Relay".to_owned(),
+                    "Relay UDP".to_owned(),
                     runtime.clone(),
                     Arc::clone(identity),
                     sess.role,
+                    sess.permissions,
                     sess.peer_id.clone(),
+                    rx,
                     event_tx.clone(),
                 );
             }
         }
         SignalingMessage::Error { message } => {
             *pending = None;
-            let _ = event_tx.send(NetEvent::Error(format!("Server: {message}")));
+            let _ = event_tx.send(NetEvent::Error(format!("Servidor: {message}")));
         }
         SignalingMessage::Ping | SignalingMessage::Pong | SignalingMessage::Registered { .. } => {}
         SignalingMessage::Register { .. } | SignalingMessage::RelayTokenRequest { .. } => {}
@@ -466,30 +523,29 @@ async fn resolve_relay_addr(addr: &str, default_port: u16) -> Option<SocketAddr>
     } else {
         format!("{addr}:{default_port}")
     };
-    let resolved = lookup_host(&with_port)
-        .await
-        .ok()?
-        .next()
-        .map(|sa| {
-            SocketAddr::new(
-                sa.ip(),
-                if addr.contains(':') {
-                    sa.port()
-                } else {
-                    default_port
-                },
-            )
-        });
+    let resolved = lookup_host(&with_port).await.ok()?.next().map(|sa| {
+        SocketAddr::new(
+            sa.ip(),
+            if addr.contains(':') {
+                sa.port()
+            } else {
+                default_port
+            },
+        )
+    });
     resolved
 }
 
-fn spawn_e2ee_handshake_thread(
+#[allow(clippy::too_many_arguments)]
+fn spawn_active_session_thread(
     mode: TransportMode,
     mode_label: String,
     runtime: tokio::runtime::Handle,
     identity: Arc<DeviceIdentity>,
     role: HandshakeRole,
+    permissions: SessionPermissions,
     peer_id: String,
+    cmd_rx: Receiver<SessionThreadCmd>,
     event_tx: Sender<NetEvent>,
 ) {
     std::thread::spawn(move || {
@@ -504,17 +560,22 @@ fn spawn_e2ee_handshake_thread(
         {
             Ok(bytes) => bytes,
             Err(err) => {
-                let _ = event_tx.send(NetEvent::Error(format!("Handshake encode error: {err}")));
+                let _ = event_tx.send(NetEvent::Error(format!(
+                    "Erro ao codificar handshake: {err}"
+                )));
                 return;
             }
         };
 
         if let Err(err) = transport.send_bytes(&frame) {
-            let _ = event_tx.send(NetEvent::Error(format!("Handshake send error: {err}")));
+            let _ = event_tx.send(NetEvent::Error(format!(
+                "Erro ao enviar handshake: {err}"
+            )));
             return;
         }
 
         let deadline = Instant::now() + Duration::from_secs(5);
+        let mut cipher_opt: Option<SessionCipher> = None;
         while Instant::now() < deadline {
             match transport.recv_bytes() {
                 Ok(Some(raw)) => {
@@ -525,28 +586,265 @@ fn spawn_e2ee_handshake_thread(
                         continue;
                     };
                     match handshake.finish(&peer_msg, role) {
-                        Ok((_peer_vk, _cipher)) => {
-                            let _ = event_tx.send(NetEvent::SessionEstablished {
-                                peer_id,
-                                mode: mode_label,
-                            });
-                            return;
+                        Ok((_peer_vk, cipher)) => {
+                            cipher_opt = Some(cipher);
+                            break;
                         }
                         Err(err) => {
-                            let _ = event_tx
-                                .send(NetEvent::Error(format!("E2EE verification failed: {err}")));
+                            let _ = event_tx.send(NetEvent::Error(format!(
+                                "Falha na verificação E2EE: {err}"
+                            )));
                             return;
                         }
                     }
                 }
                 Ok(None) => std::thread::sleep(Duration::from_millis(10)),
                 Err(err) => {
-                    let _ = event_tx.send(NetEvent::Error(format!("Transport recv error: {err}")));
+                    let _ = event_tx.send(NetEvent::Error(format!(
+                        "Erro de transporte no handshake: {err}"
+                    )));
                     return;
                 }
             }
         }
 
-        let _ = event_tx.send(NetEvent::Error("E2EE handshake timed out.".to_owned()));
+        let Some(mut cipher) = cipher_opt else {
+            let _ = event_tx.send(NetEvent::Error(
+                "Tempo esgotado no handshake E2EE.".to_owned(),
+            ));
+            return;
+        };
+
+        let _ = event_tx.send(NetEvent::SessionEstablished {
+            peer_id,
+            mode: mode_label,
+            role,
+            permissions,
+        });
+
+        run_active_session_loop(
+            &mut transport,
+            &mut cipher,
+            role,
+            permissions,
+            &cmd_rx,
+            &event_tx,
+        );
     });
+}
+
+fn run_active_session_loop(
+    transport: &mut NetworkTransport,
+    cipher: &mut SessionCipher,
+    role: HandshakeRole,
+    permissions: SessionPermissions,
+    cmd_rx: &Receiver<SessionThreadCmd>,
+    event_tx: &Sender<NetEvent>,
+) {
+    let mut next_msg_id: u32 = 1;
+    let mut reassembler = ChunkReassembler::default();
+
+    let mut host_capture = if role == HandshakeRole::Responder {
+        let count = enumerate_monitors().map(|m| m.len()).unwrap_or(1).max(1) as u32;
+        let _ = send_e2ee_protocol(
+            transport,
+            cipher,
+            &mut next_msg_id,
+            &ProtocolMessage::Control(ControlMessage::MonitorCount { count }),
+        );
+        init_host_capture(permissions)
+    } else {
+        None
+    };
+
+    let mut client_decoder = if role == HandshakeRole::Initiator {
+        OpenH264Decoder::new().ok()
+    } else {
+        None
+    };
+
+    loop {
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            match cmd {
+                SessionThreadCmd::Send(msg) => {
+                    if let ProtocolMessage::Control(ControlMessage::MonitorSwitch {
+                        monitor_index,
+                    }) = &msg
+                    {
+                        if let Some((cap, enc)) = host_capture.as_mut() {
+                            let _ = cap.switch_monitor(*monitor_index as usize);
+                            enc.force_keyframe();
+                        }
+                    }
+                    let _ = send_e2ee_protocol(transport, cipher, &mut next_msg_id, &msg);
+                }
+                SessionThreadCmd::Disconnect => {
+                    let _ = send_e2ee_protocol(
+                        transport,
+                        cipher,
+                        &mut next_msg_id,
+                        &ProtocolMessage::Control(ControlMessage::Disconnect { reason_code: 0 }),
+                    );
+                    return;
+                }
+            }
+        }
+
+        let mut drained = 0;
+        while drained < 16 {
+            match transport.recv_bytes() {
+                Ok(Some(packet)) => {
+                    drained += 1;
+                    if let Some(assembled) = reassembler.push(&packet) {
+                        if let Some(msg) = decrypt_e2ee_protocol(cipher, &assembled) {
+                            match msg {
+                                ProtocolMessage::Control(ControlMessage::Disconnect { .. }) => {
+                                    let _ = event_tx.send(NetEvent::SessionClosed(
+                                        "Sessão encerrada pelo peer remoto.".to_owned(),
+                                    ));
+                                    return;
+                                }
+                                ProtocolMessage::Control(ControlMessage::MonitorCount {
+                                    count,
+                                }) => {
+                                    let _ = event_tx.send(NetEvent::RemoteMonitorCount(
+                                        (count as usize).max(1),
+                                    ));
+                                }
+                                ProtocolMessage::Control(ControlMessage::MonitorSwitch {
+                                    monitor_index,
+                                }) => {
+                                    if let Some((cap, enc)) = host_capture.as_mut() {
+                                        let _ = cap.switch_monitor(monitor_index as usize);
+                                        enc.force_keyframe();
+                                    }
+                                }
+                                ProtocolMessage::MediaVideo(pkt) => {
+                                    if let Some(dec) = client_decoder.as_mut() {
+                                        if let Ok(Some(frame)) =
+                                            dec.decode_packet(&pkt.data, pkt.timestamp_us)
+                                        {
+                                            let _ = event_tx.send(NetEvent::VideoFrame(frame));
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                Ok(None) => break,
+                Err(_) => break,
+            }
+        }
+
+        if let Some((cap, enc)) = host_capture.as_mut() {
+            if let Ok(Some(frame)) = cap.capture_frame(16) {
+                if let Ok(chunk) = enc.encode(&frame) {
+                    let pkt = ProtocolMessage::MediaVideo(MediaPacket {
+                        sequence: chunk.sequence,
+                        timestamp_us: chunk.timestamp_us,
+                        keyframe: chunk.keyframe,
+                        data: chunk.data,
+                    });
+                    let _ = send_e2ee_protocol(transport, cipher, &mut next_msg_id, &pkt);
+                }
+            }
+        } else {
+            std::thread::sleep(Duration::from_millis(8));
+        }
+    }
+}
+
+fn init_host_capture(
+    permissions: SessionPermissions,
+) -> Option<(CaptureSession<DxgiDuplicator>, OpenH264Encoder)> {
+    if !permissions.has(Permission::ViewScreen) {
+        return None;
+    }
+    let dup = DxgiDuplicator::new(0).ok()?;
+    let cap = CaptureSession::new(dup, permissions, CaptureConfig::default()).ok()?;
+    let enc = OpenH264Encoder::new(2_500_000).ok()?;
+    Some((cap, enc))
+}
+
+fn send_e2ee_protocol(
+    transport: &mut NetworkTransport,
+    cipher: &mut SessionCipher,
+    next_msg_id: &mut u32,
+    msg: &ProtocolMessage,
+) -> Result<(), String> {
+    let encoded_frame = msg
+        .to_frame()
+        .and_then(|f| f.encode())
+        .map_err(|e| e.to_string())?;
+    let encrypted = cipher
+        .encrypt(E2EE_AAD, &encoded_frame)
+        .map_err(|e| e.to_string())?;
+
+    let msg_id = *next_msg_id;
+    *next_msg_id = next_msg_id.wrapping_add(1);
+
+    let chunks: Vec<&[u8]> = encrypted.chunks(MAX_UDP_CHUNK_PAYLOAD).collect();
+    let total = chunks.len().max(1) as u16;
+    for (idx, chunk) in chunks.into_iter().enumerate() {
+        let mut packet = Vec::with_capacity(CHUNK_HEADER_LEN + chunk.len());
+        packet.extend_from_slice(&msg_id.to_be_bytes());
+        packet.extend_from_slice(&(idx as u16).to_be_bytes());
+        packet.extend_from_slice(&total.to_be_bytes());
+        packet.extend_from_slice(chunk);
+        transport.send_bytes(&packet).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn decrypt_e2ee_protocol(cipher: &mut SessionCipher, encrypted: &[u8]) -> Option<ProtocolMessage> {
+    let plain = cipher.decrypt(E2EE_AAD, encrypted).ok()?;
+    let frame = Frame::decode(&plain).ok()?;
+    ProtocolMessage::from_frame(&frame).ok()
+}
+
+#[derive(Default)]
+struct ChunkReassembler {
+    inflight: HashMap<u32, (u16, Vec<Option<Vec<u8>>>)>,
+}
+
+impl ChunkReassembler {
+    fn push(&mut self, packet: &[u8]) -> Option<Vec<u8>> {
+        if packet.len() < CHUNK_HEADER_LEN {
+            return None;
+        }
+        let msg_id = u32::from_be_bytes([packet[0], packet[1], packet[2], packet[3]]);
+        let idx = u16::from_be_bytes([packet[4], packet[5]]) as usize;
+        let total = u16::from_be_bytes([packet[6], packet[7]]);
+        if total == 0 || idx >= total as usize {
+            return None;
+        }
+        let payload = packet[CHUNK_HEADER_LEN..].to_vec();
+        if total == 1 {
+            return Some(payload);
+        }
+
+        if self.inflight.len() > 64 {
+            self.inflight.clear();
+        }
+
+        let entry = self
+            .inflight
+            .entry(msg_id)
+            .or_insert_with(|| (total, vec![None; total as usize]));
+        if entry.0 != total || entry.1.len() != total as usize {
+            return None;
+        }
+        entry.1[idx] = Some(payload);
+        if entry.1.iter().all(|c| c.is_some()) {
+            let (_, parts) = self.inflight.remove(&msg_id)?;
+            let mut full = Vec::new();
+            for part in parts.into_iter().flatten() {
+                full.extend_from_slice(&part);
+            }
+            return Some(full);
+        }
+        None
+    }
 }

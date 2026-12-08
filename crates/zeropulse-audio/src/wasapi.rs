@@ -180,7 +180,14 @@ impl WasapiAudioBackend {
     /// Probes whether `ActivateAudioInterfaceAsync` with `VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK`
     /// can be invoked on this Windows build.
     pub fn activate_process_loopback(pid: u32) -> Result<(), AudioBackendError> {
-        use std::ffi::c_void;
+        std::thread::spawn(move || Self::activate_process_loopback_mta(pid))
+            .join()
+            .map_err(|_| {
+                AudioBackendError::DeviceError("WASAPI activation thread panicked".into())
+            })?
+    }
+
+    fn activate_process_loopback_mta(pid: u32) -> Result<(), AudioBackendError> {
         use windows::core::{implement, IUnknown, Interface, HSTRING, PWSTR};
         use windows::Win32::Foundation::{CloseHandle, E_NOINTERFACE, HANDLE, WAIT_OBJECT_0};
         use windows::Win32::Media::Audio::{
@@ -193,7 +200,7 @@ impl WasapiAudioBackend {
         };
         use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
         use windows::Win32::System::Com::{
-            CoInitializeEx, CoUninitialize, BLOB, COINIT_MULTITHREADED,
+            CoInitializeEx, CoTaskMemAlloc, CoUninitialize, BLOB, COINIT_MULTITHREADED,
         };
         use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForSingleObject};
         use windows::Win32::System::Variant::VT_BLOB;
@@ -236,7 +243,7 @@ impl WasapiAudioBackend {
 
         let handler: IActivateAudioInterfaceCompletionHandler = CompletionHandler(event).into();
 
-        let mut params = AUDIOCLIENT_ACTIVATION_PARAMS {
+        let params = AUDIOCLIENT_ACTIVATION_PARAMS {
             ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
             Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
                 ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
@@ -246,14 +253,26 @@ impl WasapiAudioBackend {
             },
         };
 
+        let size = std::mem::size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>();
+        // SAFETY: Allocate on the COM heap because PROPVARIANT's Drop calls PropVariantClear -> CoTaskMemFree.
+        let raw_params = unsafe { CoTaskMemAlloc(size) } as *mut AUDIOCLIENT_ACTIVATION_PARAMS;
+        if raw_params.is_null() {
+            return Err(AudioBackendError::DeviceError(
+                "CoTaskMemAlloc failed for AUDIOCLIENT_ACTIVATION_PARAMS".into(),
+            ));
+        }
+        unsafe {
+            raw_params.write(params);
+        }
+
         let mut blob = PROPVARIANT::default();
-        // SAFETY: Manually constructs a VT_BLOB PROPVARIANT pointing to stack `params` for the duration of ActivateAudioInterfaceAsync.
+        // SAFETY: `blob` now owns `raw_params` and frees it via PropVariantClear on drop.
         unsafe {
             let inner = &mut *blob.Anonymous.Anonymous;
             inner.vt = VT_BLOB;
             inner.Anonymous.blob = BLOB {
-                cbSize: std::mem::size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>() as u32,
-                pBlobData: (&mut params as *mut AUDIOCLIENT_ACTIVATION_PARAMS) as *mut u8,
+                cbSize: size as u32,
+                pBlobData: raw_params as *mut u8,
             };
         }
 
@@ -304,7 +323,6 @@ impl WasapiAudioBackend {
             .cast()
             .map_err(|e| AudioBackendError::DeviceError(format!("cast IAudioClient failed: {e}")))?;
 
-        let _ = std::ptr::null::<c_void>();
         Ok(())
     }
 }

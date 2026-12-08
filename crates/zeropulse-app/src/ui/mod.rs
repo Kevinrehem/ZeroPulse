@@ -13,7 +13,8 @@ use eframe::egui;
 use zeropulse_audio::WasapiAudioBackend;
 use zeropulse_capture::enumerate_monitors;
 use zeropulse_core::{
-    ControlMessage, ProtocolMessage, SessionMode, SessionPermissions, SessionState,
+    ControlMessage, HandshakeRole, Permission, ProtocolMessage, SessionMode, SessionPermissions,
+    SessionState,
 };
 use zeropulse_net::validate_peer_id;
 
@@ -71,7 +72,9 @@ pub struct ZeroPulseApp {
     show_consent_modal: bool,
     incoming_peer: String,
     viewport: GpuVideoViewport,
-    monitor_count: usize,
+    remote_monitor_count: usize,
+    active_role: Option<HandshakeRole>,
+    active_peer_id: String,
     is_fullscreen: bool,
     shortcut_guard: GlobalShortcutGuard,
     audio_controller: Option<AppAudioController<WasapiAudioBackend>>,
@@ -110,7 +113,9 @@ impl ZeroPulseApp {
             show_consent_modal: false,
             incoming_peer: String::new(),
             viewport: GpuVideoViewport::default(),
-            monitor_count,
+            remote_monitor_count: 1,
+            active_role: None,
+            active_peer_id: String::new(),
             is_fullscreen: false,
             shortcut_guard: GlobalShortcutGuard::default(),
             audio_controller,
@@ -129,18 +134,18 @@ impl eframe::App for ZeroPulseApp {
         while let Some(ev) = self.network.as_ref().and_then(|n| n.try_recv()) {
             match ev {
                 NetEvent::Connecting(url) => {
-                    self.status_msg = format!("Connecting to signaling server {url}...");
+                    self.status_msg = format!("Conectando ao servidor de sinalização {url}...");
                 }
                 NetEvent::Registered { url, .. } => {
                     self.status_msg =
-                        format!("Online (ID: {}) at {}", self.device_id_display, url);
+                        format!("Online (ID: {}) em {}", self.device_id_display, url);
                 }
                 NetEvent::IncomingOffer { from, code } => {
                     if code.trim() == self.adhoc_code {
                         let _ = self.controller.begin_handshake();
                         self.incoming_peer = from.clone();
                         self.show_consent_modal = true;
-                        self.status_msg = format!("Incoming connection request from {from}...");
+                        self.status_msg = format!("Pedido de conexão recebido de {from}...");
                     } else {
                         if let Some(net) = &self.network {
                             net.send(NetCommand::RejectOffer {
@@ -148,24 +153,47 @@ impl eframe::App for ZeroPulseApp {
                             });
                         }
                         self.status_msg =
-                            format!("Rejected connection from {from}: invalid ad-hoc code.");
+                            format!("Conexão recusada de {from}: código ad-hoc inválido.");
                     }
                 }
                 NetEvent::OfferRejected { from } => {
                     self.controller.reset(SessionMode::AdHoc);
-                    self.status_msg = format!("Connection rejected by {from}.");
+                    self.active_role = None;
+                    self.active_peer_id.clear();
+                    self.status_msg = format!("Conexão recusada por {from}.");
                 }
-                NetEvent::SessionEstablished { peer_id, mode } => {
+                NetEvent::SessionEstablished {
+                    peer_id,
+                    mode,
+                    role,
+                    permissions,
+                } => {
+                    self.active_role = Some(role);
+                    self.active_peer_id = peer_id.clone();
                     if !matches!(self.controller.state(), SessionState::Active { .. }) {
                         let _ = self.controller.begin_handshake();
                         let _ = self
                             .controller
                             .accept_with_consent(ConsentSelection::default());
+                        let _ = self.controller.update_permissions(permissions);
                     }
-                    self.status_msg = format!("E2EE session active with {peer_id} ({mode}).");
+                    self.status_msg = format!("Sessão E2EE ativa com {peer_id} ({mode}).");
+                }
+                NetEvent::VideoFrame(captured) => {
+                    if let Some(rs) = frame.wgpu_render_state() {
+                        self.viewport.upload_frame(rs, &captured);
+                    }
+                }
+                NetEvent::RemoteMonitorCount(count) => {
+                    self.remote_monitor_count = count.max(1);
                 }
                 NetEvent::SessionClosed(msg) => {
                     self.controller.reset(SessionMode::AdHoc);
+                    self.active_role = None;
+                    self.active_peer_id.clear();
+                    self.remote_monitor_count = 1;
+                    self.is_fullscreen = false;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
                     self.status_msg = msg;
                 }
                 NetEvent::Error(err) => {
@@ -173,7 +201,7 @@ impl eframe::App for ZeroPulseApp {
                 }
             }
         }
-        ctx.request_repaint_after(Duration::from_millis(100));
+        ctx.request_repaint_after(Duration::from_millis(16));
 
         if self.show_consent_modal {
             match render_consent_modal(ctx, &self.incoming_peer, &mut self.consent_selection) {
@@ -188,7 +216,7 @@ impl eframe::App for ZeroPulseApp {
                         });
                     }
                     self.show_consent_modal = false;
-                    self.status_msg = "Session accepted. Establishing E2EE tunnel...".to_owned();
+                    self.status_msg = "Sessão aceita. Estabelecendo túnel E2EE...".to_owned();
                 }
                 ConsentAction::Rejected => {
                     if let Some(net) = &self.network {
@@ -198,28 +226,63 @@ impl eframe::App for ZeroPulseApp {
                     }
                     self.controller.reset(SessionMode::AdHoc);
                     self.show_consent_modal = false;
-                    self.status_msg = "Session request rejected.".to_owned();
+                    self.status_msg = "Solicitação de sessão recusada.".to_owned();
                 }
             }
         }
 
         egui::CentralPanel::default().show(ctx, |ui| match self.controller.state() {
+            SessionState::Active { permissions, .. }
+                if self.active_role == Some(HandshakeRole::Responder) =>
+            {
+                ui.heading("ZeroPulse — Sessão Host Ativa");
+                ui.add_space(8.0);
+                ui.group(|ui| {
+                    ui.label(format!("Cliente conectado: {}", self.active_peer_id));
+                    ui.label(format!(
+                        "Permissões: Tela={} | Controle={} | Área de Transf.={} | Arquivos={} | Áudio={}",
+                        if permissions.has(Permission::ViewScreen) { "Sim" } else { "Não" },
+                        if permissions.has(Permission::ControlInput) { "Sim" } else { "Não" },
+                        if permissions.has(Permission::Clipboard) { "Sim" } else { "Não" },
+                        if permissions.has(Permission::FileTransfer) { "Sim" } else { "Não" },
+                        if permissions.has(Permission::Audio) { "Sim" } else { "Não" },
+                    ));
+                    ui.add_space(8.0);
+                    if ui.button("Desconectar").clicked() {
+                        if let Some(net) = &self.network {
+                            net.send(NetCommand::Disconnect);
+                        }
+                        self.controller.reset(SessionMode::AdHoc);
+                        self.active_role = None;
+                        self.active_peer_id.clear();
+                        self.status_msg = "Sessão encerrada pelo host.".to_owned();
+                    }
+                });
+                if !self.status_msg.is_empty() {
+                    ui.add_space(8.0);
+                    ui.colored_label(egui::Color32::LIGHT_BLUE, &self.status_msg);
+                }
+            }
             SessionState::Active { permissions, .. } => {
                 let action = render_viewport(
                     ctx,
                     ui,
                     &self.viewport,
                     permissions,
-                    self.monitor_count,
+                    self.remote_monitor_count,
                     self.controller.active_monitor_index(),
                     self.is_fullscreen,
                 );
                 match action {
                     ViewportAction::None => {}
                     ViewportAction::SwitchMonitor(idx) => {
-                        let _ = self.controller.handle_control(&ControlMessage::MonitorSwitch {
+                        let ctrl = ControlMessage::MonitorSwitch {
                             monitor_index: idx as u32,
-                        });
+                        };
+                        let _ = self.controller.handle_control(&ctrl);
+                        if let Some(net) = &self.network {
+                            net.send(NetCommand::SessionProtocol(ProtocolMessage::Control(ctrl)));
+                        }
                     }
                     ViewportAction::ToggleFullscreen => {
                         self.is_fullscreen = !self.is_fullscreen;
@@ -230,25 +293,39 @@ impl eframe::App for ZeroPulseApp {
                             net.send(NetCommand::Disconnect);
                         }
                         self.controller.reset(SessionMode::AdHoc);
+                        self.active_role = None;
+                        self.active_peer_id.clear();
+                        self.remote_monitor_count = 1;
                     }
                     ViewportAction::SendSas => {
                         match self.controller.handle_control(&ControlMessage::SendSas) {
                             Ok(()) => {
+                                if let Some(net) = &self.network {
+                                    net.send(NetCommand::SessionProtocol(
+                                        ProtocolMessage::Control(ControlMessage::SendSas),
+                                    ));
+                                }
                                 self.status_msg =
-                                    "Sent Ctrl+Alt+Del (SAS) to remote host.".to_owned();
+                                    "Ctrl+Alt+Del (SAS) enviado ao host remoto.".to_owned();
                             }
                             Err(e) => {
-                                self.status_msg = format!("SendSAS blocked: {e}");
+                                self.status_msg = format!("SendSAS bloqueado: {e}");
                             }
                         }
                     }
                     ViewportAction::InputEvents(events) => {
                         for ev in events {
-                            let _ = self.controller.authorize(&ProtocolMessage::Input(ev));
+                            let msg = ProtocolMessage::Input(ev);
+                            if self.controller.authorize(&msg).is_ok() {
+                                if let Some(net) = &self.network {
+                                    net.send(NetCommand::SessionProtocol(msg));
+                                }
+                            }
                         }
                     }
                     ViewportAction::DropFiles(paths) => {
-                        self.status_msg = format!("Queued {} file(s) for transfer.", paths.len());
+                        self.status_msg =
+                            format!("{} arquivo(s) na fila para transferência.", paths.len());
                     }
                 }
             }
@@ -270,9 +347,9 @@ impl eframe::App for ZeroPulseApp {
                         let target = normalize_peer_id(&self.remote_peer_id);
                         if !validate_peer_id(&target) {
                             self.status_msg =
-                                "Enter a valid Peer ID (e.g. 10-digit ID).".to_owned();
+                                "Informe um ID válido (ex.: ID de 10 dígitos).".to_owned();
                         } else if self.remote_code.trim().is_empty() {
-                            self.status_msg = "Enter the remote Ad-Hoc Code.".to_owned();
+                            self.status_msg = "Informe o Código Ad-Hoc remoto.".to_owned();
                         } else {
                             if let Some(net) = &self.network {
                                 net.send(NetCommand::SendOffer {
@@ -281,14 +358,14 @@ impl eframe::App for ZeroPulseApp {
                                 });
                             }
                             self.status_msg = format!(
-                                "Connecting to {} via {}...",
+                                "Conectando a {} via {}...",
                                 target, self.config.signaling_url
                             );
                         }
                     }
                     HomeAction::SimulateIncomingRequest => {
                         self.incoming_peer = if self.remote_peer_id.trim().is_empty() {
-                            "support-tech-01".to_owned()
+                            "suporte-01".to_owned()
                         } else {
                             self.remote_peer_id.clone()
                         };
@@ -298,11 +375,11 @@ impl eframe::App for ZeroPulseApp {
                         if let Err(err) = self.config.validate_signaling_url() {
                             self.status_msg = err;
                         } else if let Err(err) = self.config.save(&self.config_path) {
-                            self.status_msg = format!("Failed to save config: {err}");
+                            self.status_msg = format!("Falha ao salvar configuração: {err}");
                         } else if let Some(net) = &self.network {
                             net.send(NetCommand::Reconnect(self.config.clone()));
                             self.status_msg = format!(
-                                "Saved config. Reconnecting to {}...",
+                                "Configuração salva. Reconectando a {}...",
                                 self.config.signaling_url
                             );
                         }
@@ -327,14 +404,20 @@ impl eframe::App for ZeroPulseApp {
                         ServicePanelAction::InstallService => {
                             if let Ok(exe) = std::env::current_exe() {
                                 match request_uac_install(&exe) {
-                                    Ok(()) => self.status_msg = "Requested UAC service install.".to_owned(),
-                                    Err(e) => self.status_msg = format!("Service install failed: {e}"),
+                                    Ok(()) => {
+                                        self.status_msg =
+                                            "Instalação do serviço via UAC solicitada.".to_owned()
+                                    }
+                                    Err(e) => {
+                                        self.status_msg =
+                                            format!("Falha ao instalar serviço: {e}")
+                                    }
                                 }
                             }
                         }
                         ServicePanelAction::UninstallService => match uninstall_service() {
-                            Ok(()) => self.status_msg = "Service uninstalled.".to_owned(),
-                            Err(e) => self.status_msg = format!("Uninstall failed: {e}"),
+                            Ok(()) => self.status_msg = "Serviço desinstalado.".to_owned(),
+                            Err(e) => self.status_msg = format!("Falha ao desinstalar: {e}"),
                         },
                         ServicePanelAction::ToggleUnattended(enabled) => {
                             self.unattended_auth.set_enabled(enabled);
@@ -345,9 +428,9 @@ impl eframe::App for ZeroPulseApp {
                                 Ok(()) => {
                                     let _ = self.unattended_auth.save_dpapi(&self.unattended_path);
                                     self.status_msg =
-                                        "Unattended password saved (Argon2id + DPAPI).".to_owned();
+                                        "Senha não assistida salva (Argon2id + DPAPI).".to_owned();
                                 }
-                                Err(e) => self.status_msg = format!("Password error: {e}"),
+                                Err(e) => self.status_msg = format!("Erro na senha: {e}"),
                             }
                         }
                     }
@@ -355,7 +438,7 @@ impl eframe::App for ZeroPulseApp {
                 #[cfg(not(windows))]
                 {
                     ui.add_space(10.0);
-                    ui.label("Linux Client Mode (Windows Host Service controls disabled on this OS).");
+                    ui.label("Modo Cliente Linux (controles do Serviço Windows desativados neste SO).");
                     let _ = &self.unattended_auth;
                     let _ = &self.unattended_path;
                     let _ = &self.unattended_password_input;
