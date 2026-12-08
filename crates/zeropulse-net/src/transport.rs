@@ -156,7 +156,7 @@ impl Transport for NetworkTransport {
             },
             TransportMode::Relay(client) => {
                 let res = self.runtime.block_on(tokio::time::timeout(
-                    Duration::from_micros(50),
+                    Duration::from_millis(1),
                     client.recv_opaque(),
                 ));
                 match res {

@@ -249,6 +249,8 @@ impl eframe::App for ZeroPulseApp {
                 ConsentAction::Accepted(sel) => {
                     let _ = self.controller.begin_handshake();
                     let _ = self.controller.accept_with_consent(sel);
+                    self.active_role = Some(HandshakeRole::Responder);
+                    self.active_peer_id = self.incoming_peer.clone();
                     if let Some(net) = &self.network {
                         net.send(NetCommand::AcceptOffer {
                             peer_id: self.incoming_peer.clone(),
