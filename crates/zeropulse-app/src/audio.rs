@@ -3,8 +3,8 @@
 use std::collections::BTreeSet;
 
 use zeropulse_audio::{
-    enumerate_audio_processes, AudioBackend, AudioError, AudioProcessInfo, AudioSessionManager,
-    WasapiAudioBackend,
+    enumerate_audio_processes, AudioBackend, AudioCaptureMode, AudioError, AudioProcessInfo,
+    AudioSessionManager, WasapiAudioBackend,
 };
 use zeropulse_core::{AudioCapture, AudioFrame, Permission, PermissionError, SessionPermissions};
 
@@ -72,22 +72,48 @@ impl<B: AudioBackend> AppAudioController<B> {
         self.muted = muted;
     }
 
+    /// Filters a list of PIDs to only those present in `known_processes`.
+    pub fn filter_known_pids(&self, pids: &[u32]) -> Vec<u32> {
+        pids.iter()
+            .copied()
+            .filter(|pid| self.known_processes.iter().any(|p| p.pid == *pid))
+            .collect()
+    }
+
     /// Toggles a process PID in the active per-app audio capture list.
     pub fn toggle_pid(&mut self, pid: u32) -> Result<(), AppAudioError> {
-        if self.selected_pids.contains(&pid) {
-            self.selected_pids.remove(&pid);
+        let mut next = self.selected_pids.clone();
+        if next.contains(&pid) {
+            next.remove(&pid);
         } else {
-            self.selected_pids.insert(pid);
+            next.insert(pid);
         }
-        let pids: Vec<u32> = self.selected_pids.iter().copied().collect();
-        self.manager.set_target_pids(&pids, &self.known_processes)?;
+        let pids: Vec<u32> = next.iter().copied().collect();
+        if let Err(err) = self.manager.set_target_pids(&pids, &self.known_processes) {
+            if matches!(self.manager.mode(), AudioCaptureMode::GlobalLoopback) {
+                self.selected_pids.clear();
+            }
+            return Err(err.into());
+        }
+        self.selected_pids = match self.manager.mode() {
+            AudioCaptureMode::GlobalLoopback => BTreeSet::new(),
+            AudioCaptureMode::ProcessLoopback { .. } => next,
+        };
         Ok(())
     }
 
     /// Explicitly sets the selected process PIDs.
     pub fn set_selected_pids(&mut self, pids: &[u32]) -> Result<(), AppAudioError> {
-        self.manager.set_target_pids(pids, &self.known_processes)?;
-        self.selected_pids = pids.iter().copied().collect();
+        if let Err(err) = self.manager.set_target_pids(pids, &self.known_processes) {
+            if matches!(self.manager.mode(), AudioCaptureMode::GlobalLoopback) {
+                self.selected_pids.clear();
+            }
+            return Err(err.into());
+        }
+        self.selected_pids = match self.manager.mode() {
+            AudioCaptureMode::GlobalLoopback => BTreeSet::new(),
+            AudioCaptureMode::ProcessLoopback { .. } => pids.iter().copied().collect(),
+        };
         Ok(())
     }
 

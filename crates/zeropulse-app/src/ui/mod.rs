@@ -11,15 +11,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
-use zeropulse_audio::WasapiAudioBackend;
 use zeropulse_capture::enumerate_monitors;
 use zeropulse_core::{
     CapturedFrame, ControlMessage, HandshakeRole, Permission, ProtocolMessage, SessionMode,
-    SessionPermissions, SessionState,
+    SessionState,
 };
 use zeropulse_net::validate_peer_id;
 
-use crate::audio::AppAudioController;
 use crate::input::GlobalShortcutGuard;
 use crate::network::{NetCommand, NetEvent, NetworkWorker};
 #[cfg(windows)]
@@ -81,7 +79,7 @@ pub struct ZeroPulseApp {
     current_fps: f32,
     is_fullscreen: bool,
     shortcut_guard: GlobalShortcutGuard,
-    audio_controller: Option<AppAudioController<WasapiAudioBackend>>,
+    audio_panel: Option<audio_panel::AudioPanelState>,
     unattended_auth: UnattendedAuthenticator,
     unattended_path: std::path::PathBuf,
     unattended_password_input: String,
@@ -97,11 +95,7 @@ impl ZeroPulseApp {
         let identity = Arc::new(load_or_create_identity(&identity_path));
         let (wire_id, device_id_display) = format_numeric_device_id(&identity.device_id());
         let monitor_count = enumerate_monitors().map(|m| m.len()).unwrap_or(1).max(1);
-        let mut audio_controller =
-            AppAudioController::new_wasapi(SessionPermissions::all()).ok();
-        if let Some(audio) = &mut audio_controller {
-            let _ = audio.refresh_processes();
-        }
+        let audio_panel = audio_panel::AudioPanelState::new_supported();
         let unattended_path = config_dir.join("unattended.dpapi");
         let unattended_auth =
             UnattendedAuthenticator::load_dpapi(&unattended_path).unwrap_or_default();
@@ -129,7 +123,7 @@ impl ZeroPulseApp {
             current_fps: 0.0,
             is_fullscreen: false,
             shortcut_guard: GlobalShortcutGuard::default(),
-            audio_controller,
+            audio_panel,
             unattended_auth,
             unattended_path,
             unattended_password_input: String::new(),
@@ -224,10 +218,10 @@ impl eframe::App for ZeroPulseApp {
                         let _ = self.controller.update_permissions(permissions);
                     }
                     if role == HandshakeRole::Responder {
-                        if let (Some(audio), Some(net)) = (&self.audio_controller, &self.network) {
+                        if let (Some(audio), Some(net)) = (&self.audio_panel, &self.network) {
                             net.send(NetCommand::UpdateAudioConfig {
-                                muted: audio.is_muted(),
-                                pids: audio.selected_pids().iter().copied().collect(),
+                                muted: audio.muted,
+                                pids: audio.selected_pids.iter().copied().collect(),
                             });
                         }
                     }
@@ -242,6 +236,15 @@ impl eframe::App for ZeroPulseApp {
                 }
                 NetEvent::RemoteMonitorCount(count) => {
                     self.remote_monitor_count = count.max(1);
+                }
+                NetEvent::AudioState {
+                    selected_pids,
+                    warning,
+                } => {
+                    if let Some(panel) = &mut self.audio_panel {
+                        panel.selected_pids = selected_pids.into_iter().collect();
+                        panel.warning = warning;
+                    }
                 }
                 NetEvent::SessionClosed(msg) => {
                     self.controller.reset(SessionMode::AdHoc);
@@ -392,12 +395,12 @@ impl eframe::App for ZeroPulseApp {
                     });
 
                     ui.add_space(10.0);
-                    if let Some(audio) = &mut self.audio_controller {
+                    if let Some(audio) = &mut self.audio_panel {
                         if render_audio_panel(ui, audio) {
                             if let Some(net) = &self.network {
                                 net.send(NetCommand::UpdateAudioConfig {
-                                    muted: audio.is_muted(),
-                                    pids: audio.selected_pids().iter().copied().collect(),
+                                    muted: audio.muted,
+                                    pids: audio.selected_pids.iter().copied().collect(),
                                 });
                             }
                         }
@@ -542,7 +545,7 @@ impl eframe::App for ZeroPulseApp {
                 }
 
                 ui.add_space(10.0);
-                if let Some(audio) = &mut self.audio_controller {
+                if let Some(audio) = &mut self.audio_panel {
                     render_audio_panel(ui, audio);
                 }
 

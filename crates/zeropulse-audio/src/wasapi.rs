@@ -86,15 +86,12 @@ impl<B: AudioBackend> AudioSessionManager<B> {
             validate_pid(pid, known_processes)?;
         }
 
-        if let AudioCaptureMode::ProcessLoopback { pids: old_pids } = &self.mode {
-            for &old in old_pids {
-                if !pids.contains(&old) {
+        if pids.is_empty() {
+            if let AudioCaptureMode::ProcessLoopback { pids: old_pids } = &self.mode {
+                for &old in old_pids {
                     self.backend.stop_pid(old);
                 }
             }
-        }
-
-        if pids.is_empty() {
             self.backend
                 .start_global_loopback()
                 .map_err(|e| AudioError::Backend(e.to_string()))?;
@@ -102,20 +99,42 @@ impl<B: AudioBackend> AudioSessionManager<B> {
             return Ok(());
         }
 
+        let old_pids: Vec<u32> = match &self.mode {
+            AudioCaptureMode::ProcessLoopback { pids: old } => old.clone(),
+            AudioCaptureMode::GlobalLoopback => Vec::new(),
+        };
+
+        let mut newly_started = Vec::new();
         for &pid in pids {
+            let was_active = old_pids.contains(&pid);
             match self.backend.start_process_loopback(pid) {
-                Ok(()) => {}
-                Err(AudioBackendError::ProcessLoopbackUnsupported(_)) => {
-                    for &started in pids {
+                Ok(()) => {
+                    if !was_active {
+                        newly_started.push(pid);
+                    }
+                }
+                Err(err) => {
+                    for started in newly_started {
                         self.backend.stop_pid(started);
+                    }
+                    for old in old_pids {
+                        self.backend.stop_pid(old);
                     }
                     self.backend
                         .start_global_loopback()
                         .map_err(|e| AudioError::Backend(e.to_string()))?;
                     self.mode = AudioCaptureMode::GlobalLoopback;
-                    return Ok(());
+                    return match err {
+                        AudioBackendError::ProcessLoopbackUnsupported(_) => Ok(()),
+                        AudioBackendError::DeviceError(_) => Err(AudioError::Backend(err.to_string())),
+                    };
                 }
-                Err(e) => return Err(AudioError::Backend(e.to_string())),
+            }
+        }
+
+        for old in old_pids {
+            if !pids.contains(&old) {
+                self.backend.stop_pid(old);
             }
         }
 
@@ -215,18 +234,31 @@ impl WasapiAudioBackend {
         client: windows::Win32::Media::Audio::IAudioClient,
         stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
         tx: std::sync::mpsc::SyncSender<AudioFrame>,
-    ) -> Result<(), AudioBackendError> {
+        init_tx: std::sync::mpsc::SyncSender<Result<(), AudioBackendError>>,
+    ) {
         use std::sync::atomic::Ordering;
         use std::time::{Duration, Instant};
         use windows::Win32::Media::Audio::{IAudioCaptureClient, AUDCLNT_BUFFERFLAGS_SILENT};
 
         // SAFETY: `client` is already initialized on this MTA thread.
-        let capture: IAudioCaptureClient = unsafe { client.GetService() }.map_err(|e| {
-            AudioBackendError::DeviceError(format!("GetService(IAudioCaptureClient) failed: {e}"))
-        })?;
+        let capture: IAudioCaptureClient = match unsafe { client.GetService() } {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = init_tx.send(Err(AudioBackendError::DeviceError(format!(
+                    "GetService(IAudioCaptureClient) failed: {e}"
+                ))));
+                return;
+            }
+        };
 
-        unsafe { client.Start() }
-            .map_err(|e| AudioBackendError::DeviceError(format!("IAudioClient::Start failed: {e}")))?;
+        if let Err(e) = unsafe { client.Start() } {
+            let _ = init_tx.send(Err(AudioBackendError::DeviceError(format!(
+                "IAudioClient::Start failed: {e}"
+            ))));
+            return;
+        }
+
+        let _ = init_tx.send(Ok(()));
 
         let mut acc: Vec<f32> = Vec::with_capacity(OPUS_FRAME_SAMPLES * 2);
         let start = Instant::now();
@@ -285,7 +317,6 @@ impl WasapiAudioBackend {
         }
 
         let _ = unsafe { client.Stop() };
-        Ok(())
     }
 
     fn spawn_global_capture() -> Result<CaptureStreamHandle, AudioBackendError> {
@@ -357,8 +388,7 @@ impl WasapiAudioBackend {
 
                 match init_res {
                     Ok(client) => {
-                        let _ = init_tx.send(Ok(()));
-                        let _ = Self::pump_capture_client(client, stop_clone, frame_tx);
+                        Self::pump_capture_client(client, stop_clone, frame_tx, init_tx);
                     }
                     Err(err) => {
                         let _ = init_tx.send(Err(err));
@@ -390,7 +420,8 @@ impl WasapiAudioBackend {
         use std::sync::atomic::AtomicBool;
         use std::sync::{mpsc, Arc};
         use windows::Win32::Media::Audio::{
-            AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK,
+            AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
+            AUDCLNT_STREAMFLAGS_LOOPBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
         };
         use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 
@@ -416,10 +447,13 @@ impl WasapiAudioBackend {
                 let init_res = (|| -> Result<windows::Win32::Media::Audio::IAudioClient, AudioBackendError> {
                     let client = Self::activate_process_loopback_client(pid)?;
                     let fmt = Self::target_wave_format();
+                    let flags = AUDCLNT_STREAMFLAGS_LOOPBACK
+                        | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+                        | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
                     unsafe {
                         client.Initialize(
                             AUDCLNT_SHAREMODE_SHARED,
-                            AUDCLNT_STREAMFLAGS_LOOPBACK,
+                            flags,
                             200_000,
                             0,
                             &fmt,
@@ -436,8 +470,7 @@ impl WasapiAudioBackend {
 
                 match init_res {
                     Ok(client) => {
-                        let _ = init_tx.send(Ok(()));
-                        let _ = Self::pump_capture_client(client, stop_clone, frame_tx);
+                        Self::pump_capture_client(client, stop_clone, frame_tx, init_tx);
                     }
                     Err(err) => {
                         let _ = init_tx.send(Err(err));
@@ -504,7 +537,7 @@ impl WasapiAudioBackend {
             VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
         };
         use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
-        use windows::Win32::System::Com::{CoTaskMemAlloc, BLOB};
+        use windows::Win32::System::Com::{CoTaskMemAlloc, IAgileObject, IAgileObject_Impl, BLOB};
         use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForSingleObject};
         use windows::Win32::System::Variant::VT_BLOB;
 
@@ -520,8 +553,10 @@ impl WasapiAudioBackend {
             .map_err(|e| AudioBackendError::DeviceError(format!("CreateEventW failed: {e}")))?;
         let _event_guard = EventGuard(event);
 
-        #[implement(IActivateAudioInterfaceCompletionHandler)]
+        #[implement(IActivateAudioInterfaceCompletionHandler, IAgileObject)]
         struct CompletionHandler(HANDLE);
+
+        impl IAgileObject_Impl for CompletionHandler_Impl {}
 
         impl IActivateAudioInterfaceCompletionHandler_Impl for CompletionHandler_Impl {
             fn ActivateCompleted(
@@ -630,19 +665,20 @@ impl Default for WasapiAudioBackend {
 impl AudioBackend for WasapiAudioBackend {
     fn start_process_loopback(&mut self, pid: u32) -> Result<(), AudioBackendError> {
         if self.pid_streams.contains_key(&pid) {
+            self.global_stream = None;
             return Ok(());
         }
-        self.global_stream = None;
         let stream = Self::spawn_process_capture(pid)?;
         self.pid_streams.insert(pid, stream);
+        self.global_stream = None;
         Ok(())
     }
 
     fn start_global_loopback(&mut self) -> Result<(), AudioBackendError> {
+        self.pid_streams.clear();
         if self.global_stream.is_some() {
             return Ok(());
         }
-        self.pid_streams.clear();
         self.global_stream = Some(Self::spawn_global_capture()?);
         Ok(())
     }
@@ -655,14 +691,26 @@ impl AudioBackend for WasapiAudioBackend {
         let Some(stream) = self.pid_streams.get(&pid) else {
             return Ok(None);
         };
-        Ok(stream.rx.try_recv().ok())
+        match stream.rx.try_recv() {
+            Ok(frame) => Ok(Some(frame)),
+            Err(std::sync::mpsc::TryRecvError::Empty) => Ok(None),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Err(AudioBackendError::DeviceError(
+                format!("WASAPI process capture thread for PID {pid} disconnected"),
+            )),
+        }
     }
 
     fn read_global_frame(&mut self) -> Result<Option<AudioFrame>, AudioBackendError> {
         let Some(stream) = &self.global_stream else {
             return Ok(None);
         };
-        Ok(stream.rx.try_recv().ok())
+        match stream.rx.try_recv() {
+            Ok(frame) => Ok(Some(frame)),
+            Err(std::sync::mpsc::TryRecvError::Empty) => Ok(None),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Err(AudioBackendError::DeviceError(
+                "WASAPI global capture thread disconnected".into(),
+            )),
+        }
     }
 }
 
@@ -1077,5 +1125,153 @@ mod tests {
 
         let global = fallback_mgr.read_audio().unwrap().unwrap();
         assert_eq!(global.samples, vec![0.9; 4]);
+    }
+
+    struct FailingDeviceMockBackend {
+        fail_pids: Vec<u32>,
+        started_pids: Vec<u32>,
+        stopped_pids: Vec<u32>,
+        global_active: bool,
+        global_frame: Option<AudioFrame>,
+        disconnect_pid_read: bool,
+    }
+
+    impl AudioBackend for FailingDeviceMockBackend {
+        fn start_process_loopback(&mut self, pid: u32) -> Result<(), AudioBackendError> {
+            if self.fail_pids.contains(&pid) {
+                Err(AudioBackendError::DeviceError(format!(
+                    "AUDCLNT_E_UNSUPPORTED_FORMAT for PID {pid}"
+                )))
+            } else {
+                self.global_active = false;
+                if !self.started_pids.contains(&pid) {
+                    self.started_pids.push(pid);
+                }
+                Ok(())
+            }
+        }
+
+        fn start_global_loopback(&mut self) -> Result<(), AudioBackendError> {
+            self.started_pids.clear();
+            self.global_active = true;
+            Ok(())
+        }
+
+        fn stop_pid(&mut self, pid: u32) {
+            self.started_pids.retain(|&p| p != pid);
+            self.stopped_pids.push(pid);
+        }
+
+        fn read_pid_frame(&mut self, pid: u32) -> Result<Option<AudioFrame>, AudioBackendError> {
+            if self.disconnect_pid_read {
+                return Err(AudioBackendError::DeviceError(format!(
+                    "WASAPI process capture thread for PID {pid} disconnected"
+                )));
+            }
+            Ok(None)
+        }
+
+        fn read_global_frame(&mut self) -> Result<Option<AudioFrame>, AudioBackendError> {
+            if self.global_active {
+                Ok(self.global_frame.clone())
+            } else {
+                Ok(None)
+            }
+        }
+    }
+
+    #[test]
+    fn tr01_device_error_preserves_global_loopback() {
+        let processes = vec![AudioProcessInfo {
+            pid: 101,
+            name: "game.exe".into(),
+            active: true,
+        }];
+        let backend = FailingDeviceMockBackend {
+            fail_pids: vec![101],
+            started_pids: Vec::new(),
+            stopped_pids: Vec::new(),
+            global_active: false,
+            global_frame: Some(AudioFrame {
+                sample_rate: 48_000,
+                channels: 2,
+                timestamp_us: 42,
+                samples: vec![0.5; 4],
+            }),
+            disconnect_pid_read: false,
+        };
+        let mut mgr = AudioSessionManager::new(backend, audio_perms()).unwrap();
+        let err = mgr
+            .set_target_pids(&[101], &processes)
+            .expect_err("DeviceError should be reported");
+        assert!(matches!(err, AudioError::Backend(_)));
+        assert_eq!(mgr.mode(), &AudioCaptureMode::GlobalLoopback);
+
+        let frame = mgr
+            .read_audio()
+            .unwrap()
+            .expect("global loopback must remain active after DeviceError");
+        assert_eq!(frame.samples, vec![0.5; 4]);
+    }
+
+    #[test]
+    fn te01_multi_pid_partial_failure_cleans_up_and_preserves_global() {
+        let processes = vec![
+            AudioProcessInfo {
+                pid: 101,
+                name: "game.exe".into(),
+                active: true,
+            },
+            AudioProcessInfo {
+                pid: 202,
+                name: "discord.exe".into(),
+                active: true,
+            },
+        ];
+        let backend = FailingDeviceMockBackend {
+            fail_pids: vec![202],
+            started_pids: Vec::new(),
+            stopped_pids: Vec::new(),
+            global_active: false,
+            global_frame: Some(AudioFrame {
+                sample_rate: 48_000,
+                channels: 2,
+                timestamp_us: 50,
+                samples: vec![0.3; 4],
+            }),
+            disconnect_pid_read: false,
+        };
+        let mut mgr = AudioSessionManager::new(backend, audio_perms()).unwrap();
+        let err = mgr
+            .set_target_pids(&[101, 202], &processes)
+            .expect_err("partial failure should return Backend error");
+        assert!(matches!(err, AudioError::Backend(_)));
+        assert_eq!(mgr.mode(), &AudioCaptureMode::GlobalLoopback);
+        assert!(mgr.backend.stopped_pids.contains(&101));
+        assert!(mgr.backend.started_pids.is_empty());
+        assert!(mgr.backend.global_active);
+    }
+
+    #[test]
+    fn tr03_disconnected_pid_read_returns_audio_failure() {
+        let processes = vec![AudioProcessInfo {
+            pid: 101,
+            name: "game.exe".into(),
+            active: true,
+        }];
+        let backend = FailingDeviceMockBackend {
+            fail_pids: Vec::new(),
+            started_pids: Vec::new(),
+            stopped_pids: Vec::new(),
+            global_active: false,
+            global_frame: None,
+            disconnect_pid_read: true,
+        };
+        let mut mgr = AudioSessionManager::new(backend, audio_perms()).unwrap();
+        mgr.set_target_pids(&[101], &processes).unwrap();
+        let err = mgr
+            .read_audio()
+            .expect_err("disconnected capture channel should surface PlatformError");
+        assert!(matches!(err, PlatformError::AudioFailure(_)));
     }
 }

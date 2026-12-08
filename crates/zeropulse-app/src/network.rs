@@ -79,6 +79,10 @@ pub enum NetEvent {
     PermissionsUpdated(SessionPermissions),
     VideoFrame(CapturedFrame),
     RemoteMonitorCount(usize),
+    AudioState {
+        selected_pids: Vec<u32>,
+        warning: Option<String>,
+    },
     SessionClosed(String),
     Error(String),
 }
@@ -911,7 +915,28 @@ fn run_active_session_loop(
                     if let Some(audio) = host_audio.as_mut() {
                         audio.set_muted(muted);
                         let _ = audio.refresh_processes();
-                        let _ = audio.set_selected_pids(&pids);
+                        let valid_pids = audio.filter_known_pids(&pids);
+                        if let Err(err) = audio.set_selected_pids(&valid_pids) {
+                            let _ = event_tx.send(NetEvent::AudioState {
+                                selected_pids: audio.selected_pids().iter().copied().collect(),
+                                warning: Some(format!(
+                                    "Falha ao capturar áudio por aplicativo (mantendo loopback global): {err}"
+                                )),
+                            });
+                        } else if !valid_pids.is_empty() && audio.selected_pids().is_empty() {
+                            let _ = event_tx.send(NetEvent::AudioState {
+                                selected_pids: Vec::new(),
+                                warning: Some(
+                                    "Process Loopback não suportado neste Windows; usando loopback global."
+                                        .to_owned(),
+                                ),
+                            });
+                        } else if valid_pids.len() != pids.len() {
+                            let _ = event_tx.send(NetEvent::AudioState {
+                                selected_pids: audio.selected_pids().iter().copied().collect(),
+                                warning: None,
+                            });
+                        }
                     }
                 }
                 SessionThreadCmd::Disconnect => {
@@ -1055,7 +1080,19 @@ fn run_active_session_loop(
                                 enqueue_e2ee_protocol(&mut mux, cipher, &mut next_msg_id, &pkt);
                             }
                         }
-                        _ => break,
+                        Ok(None) => break,
+                        Err(err) => {
+                            if !audio.selected_pids().is_empty() {
+                                let _ = audio.set_selected_pids(&[]);
+                                let _ = event_tx.send(NetEvent::AudioState {
+                                    selected_pids: Vec::new(),
+                                    warning: Some(format!(
+                                        "Captura por aplicativo interrompida ({err}); retornando para loopback global."
+                                    )),
+                                });
+                            }
+                            break;
+                        }
                     }
                 }
             }

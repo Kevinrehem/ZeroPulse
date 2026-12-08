@@ -319,3 +319,118 @@ fn te03_runtime_permission_revocation_blocks_events() {
         PermissionError::PermissionDenied(Permission::FileTransfer)
     );
 }
+
+#[derive(Default)]
+struct FailingProcessAudioBackend {
+    active_pids: Vec<u32>,
+    global_started: bool,
+    fail_pid: Option<u32>,
+}
+
+impl AudioBackend for FailingProcessAudioBackend {
+    fn start_process_loopback(&mut self, pid: u32) -> Result<(), AudioBackendError> {
+        if self.fail_pid == Some(pid) {
+            return Err(AudioBackendError::DeviceError(format!(
+                "simulated DeviceError for PID {pid}"
+            )));
+        }
+        self.global_started = false;
+        if !self.active_pids.contains(&pid) {
+            self.active_pids.push(pid);
+        }
+        Ok(())
+    }
+
+    fn start_global_loopback(&mut self) -> Result<(), AudioBackendError> {
+        self.active_pids.clear();
+        self.global_started = true;
+        Ok(())
+    }
+
+    fn stop_pid(&mut self, pid: u32) {
+        self.active_pids.retain(|&p| p != pid);
+    }
+
+    fn read_pid_frame(&mut self, pid: u32) -> Result<Option<AudioFrame>, AudioBackendError> {
+        if self.active_pids.contains(&pid) {
+            Ok(Some(AudioFrame {
+                sample_rate: 48_000,
+                channels: 2,
+                timestamp_us: 100,
+                samples: vec![0.25; 960],
+            }))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn read_global_frame(&mut self) -> Result<Option<AudioFrame>, AudioBackendError> {
+        if self.global_started {
+            Ok(Some(AudioFrame {
+                sample_rate: 48_000,
+                channels: 2,
+                timestamp_us: 200,
+                samples: vec![0.5; 960],
+            }))
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+#[test]
+fn tr02_toggle_pid_failure_rolls_back_and_preserves_global() {
+    let perms = SessionPermissions::all();
+    let backend = FailingProcessAudioBackend {
+        fail_pid: Some(202),
+        ..Default::default()
+    };
+    let mut ctrl = AppAudioController::with_backend(backend, perms).expect("init audio controller");
+    ctrl.set_known_processes(vec![
+        AudioProcessInfo {
+            pid: 101,
+            name: "app.exe".to_owned(),
+            active: true,
+        },
+        AudioProcessInfo {
+            pid: 202,
+            name: "broken.exe".to_owned(),
+            active: true,
+        },
+    ]);
+
+    // Happy path: selecting 101 succeeds and updates selected_pids.
+    ctrl.toggle_pid(101).expect("101 should succeed");
+    assert!(ctrl.selected_pids().contains(&101));
+
+    // Failure path: selecting 202 fails with DeviceError, rolls back selected_pids, and preserves GlobalLoopback.
+    let err = ctrl.toggle_pid(202).expect_err("202 must fail");
+    assert!(!err.to_string().is_empty());
+    assert!(ctrl.selected_pids().is_empty());
+
+    let frame = ctrl
+        .poll_audio(perms)
+        .expect("poll_audio should succeed via GlobalLoopback")
+        .expect("global frame must remain available");
+    assert_eq!(frame.samples[0], 0.5);
+}
+
+#[test]
+fn te02_filter_known_pids_drops_exited_process_and_keeps_active() {
+    let perms = SessionPermissions::all();
+    let mut ctrl =
+        AppAudioController::with_backend(MockAudioBackend::default(), perms).expect("init");
+    ctrl.set_known_processes(vec![AudioProcessInfo {
+        pid: 101,
+        name: "app.exe".to_owned(),
+        active: true,
+    }]);
+
+    let valid = ctrl.filter_known_pids(&[101, 9999]);
+    assert_eq!(valid, vec![101]);
+
+    ctrl.set_selected_pids(&valid)
+        .expect("active PID should succeed after filtering terminated PID");
+    assert!(ctrl.selected_pids().contains(&101));
+    assert!(!ctrl.selected_pids().contains(&9999));
+}
