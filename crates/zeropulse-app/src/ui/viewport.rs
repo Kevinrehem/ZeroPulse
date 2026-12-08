@@ -21,6 +21,20 @@ pub struct GpuVideoViewport {
 impl GpuVideoViewport {
     /// Uploads a decoded BGRA8 `CapturedFrame` directly to the GPU texture.
     pub fn upload_frame(&mut self, render_state: &RenderState, frame: &CapturedFrame) {
+        self.upload_frame_with_format(render_state, frame, wgpu::TextureFormat::Bgra8UnormSrgb);
+    }
+
+    /// Uploads a decoded RGBA8 `CapturedFrame` directly to the GPU texture without CPU R/B swap.
+    pub fn upload_frame_rgba(&mut self, render_state: &RenderState, frame: &CapturedFrame) {
+        self.upload_frame_with_format(render_state, frame, wgpu::TextureFormat::Rgba8UnormSrgb);
+    }
+
+    fn upload_frame_with_format(
+        &mut self,
+        render_state: &RenderState,
+        frame: &CapturedFrame,
+        format: wgpu::TextureFormat,
+    ) {
         if frame.width == 0 || frame.height == 0 {
             return;
         }
@@ -43,7 +57,7 @@ impl GpuVideoViewport {
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Bgra8UnormSrgb,
+                format,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
             });

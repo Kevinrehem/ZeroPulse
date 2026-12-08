@@ -25,8 +25,8 @@ use crate::network::{NetCommand, NetEvent, NetworkWorker};
 #[cfg(windows)]
 use crate::service::{request_uac_install, uninstall_service};
 use crate::session::{
-    format_numeric_device_id, generate_adhoc_code, load_or_create_identity, normalize_peer_id,
-    AppConfig, ConsentSelection, SessionController,
+    format_numeric_device_id, load_or_create_identity, normalize_peer_id, AppConfig,
+    ConsentSelection, SessionController,
 };
 use crate::unattended::UnattendedAuthenticator;
 use audio_panel::render_audio_panel;
@@ -61,9 +61,8 @@ fn app_config_dir() -> std::path::PathBuf {
 
 pub struct ZeroPulseApp {
     device_id_display: String,
-    adhoc_code: String,
     remote_peer_id: String,
-    remote_code: String,
+    remote_password: String,
     config: AppConfig,
     config_path: std::path::PathBuf,
     network: Option<NetworkWorker>,
@@ -98,8 +97,11 @@ impl ZeroPulseApp {
         let identity = Arc::new(load_or_create_identity(&identity_path));
         let (wire_id, device_id_display) = format_numeric_device_id(&identity.device_id());
         let monitor_count = enumerate_monitors().map(|m| m.len()).unwrap_or(1).max(1);
-        let audio_controller =
+        let mut audio_controller =
             AppAudioController::new_wasapi(SessionPermissions::all()).ok();
+        if let Some(audio) = &mut audio_controller {
+            let _ = audio.refresh_processes();
+        }
         let unattended_path = config_dir.join("unattended.dpapi");
         let unattended_auth =
             UnattendedAuthenticator::load_dpapi(&unattended_path).unwrap_or_default();
@@ -107,9 +109,8 @@ impl ZeroPulseApp {
 
         Self {
             device_id_display,
-            adhoc_code: generate_adhoc_code(),
             remote_peer_id: String::new(),
-            remote_code: String::new(),
+            remote_password: String::new(),
             config,
             config_path,
             network,
@@ -151,20 +152,49 @@ impl eframe::App for ZeroPulseApp {
                     self.status_msg =
                         format!("Online (ID: {}) em {}", self.device_id_display, url);
                 }
-                NetEvent::IncomingOffer { from, code } => {
-                    if code.trim() == self.adhoc_code {
+                NetEvent::IncomingOffer { from, password } => {
+                    if self.unattended_auth.config().enabled
+                        && password.as_deref().is_some_and(|pw| !pw.is_empty())
+                    {
+                        let pw = password.as_deref().unwrap_or_default();
+                        match self
+                            .unattended_auth
+                            .authenticate_password(&from, pw, Instant::now())
+                        {
+                            Ok(perms) => {
+                                let _ = self.controller.begin_handshake();
+                                let _ = self
+                                    .controller
+                                    .accept_with_consent(ConsentSelection::default());
+                                let _ = self.controller.update_permissions(perms);
+                                self.active_role = Some(HandshakeRole::Responder);
+                                self.active_peer_id = from.clone();
+                                if let Some(net) = &self.network {
+                                    net.send(NetCommand::AcceptOffer {
+                                        peer_id: from.clone(),
+                                        permissions_bitmask: perms.bits(),
+                                    });
+                                }
+                                self.status_msg = format!(
+                                    "Acesso não assistido autorizado para {from}. Estabelecendo túnel E2EE..."
+                                );
+                            }
+                            Err(err) => {
+                                if let Some(net) = &self.network {
+                                    net.send(NetCommand::RejectOffer {
+                                        peer_id: from.clone(),
+                                    });
+                                }
+                                self.status_msg = format!(
+                                    "Conexão recusada de {from}: {err}"
+                                );
+                            }
+                        }
+                    } else {
                         let _ = self.controller.begin_handshake();
                         self.incoming_peer = from.clone();
                         self.show_consent_modal = true;
                         self.status_msg = format!("Pedido de conexão recebido de {from}...");
-                    } else {
-                        if let Some(net) = &self.network {
-                            net.send(NetCommand::RejectOffer {
-                                peer_id: from.clone(),
-                            });
-                        }
-                        self.status_msg =
-                            format!("Conexão recusada de {from}: código ad-hoc inválido.");
                     }
                 }
                 NetEvent::OfferRejected { from } => {
@@ -232,7 +262,7 @@ impl eframe::App for ZeroPulseApp {
 
         if let Some(captured) = latest_video_frame {
             if let Some(rs) = frame.wgpu_render_state() {
-                self.viewport.upload_frame(rs, &captured);
+                self.viewport.upload_frame_rgba(rs, &captured);
             }
         }
         let fps_elapsed = self.fps_window_start.elapsed().as_secs_f32();
@@ -457,30 +487,29 @@ impl eframe::App for ZeroPulseApp {
                     match render_home(
                         ui,
                         &self.device_id_display,
-                        &self.adhoc_code,
                         &mut self.remote_peer_id,
-                        &mut self.remote_code,
+                        &mut self.remote_password,
                         &mut self.config,
                         &self.status_msg,
                     ) {
                     HomeAction::None => {}
-                    HomeAction::RegenerateCode => {
-                        self.adhoc_code = generate_adhoc_code();
-                    }
                     HomeAction::ConnectToPeer => {
                         let target = normalize_peer_id(&self.remote_peer_id);
                         if !validate_peer_id(&target) {
                             self.status_msg =
                                 "Informe um ID válido (ex.: ID de 10 dígitos).".to_owned();
-                        } else if self.remote_code.trim().is_empty() {
-                            self.status_msg = "Informe o Código Ad-Hoc remoto.".to_owned();
                         } else {
                             self.config.record_recent_peer(&target);
                             let _ = self.config.save(&self.config_path);
+                            let password = if self.remote_password.is_empty() {
+                                None
+                            } else {
+                                Some(self.remote_password.clone())
+                            };
                             if let Some(net) = &self.network {
                                 net.send(NetCommand::SendOffer {
                                     target_peer_id: target.clone(),
-                                    adhoc_code: self.remote_code.trim().to_owned(),
+                                    password,
                                 });
                             }
                             self.status_msg = format!(

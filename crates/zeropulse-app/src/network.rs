@@ -38,7 +38,7 @@ pub enum NetCommand {
     Reconnect(AppConfig),
     SendOffer {
         target_peer_id: String,
-        adhoc_code: String,
+        password: Option<String>,
     },
     AcceptOffer {
         peer_id: String,
@@ -65,7 +65,7 @@ pub enum NetEvent {
     },
     IncomingOffer {
         from: String,
-        code: String,
+        password: Option<String>,
     },
     OfferRejected {
         from: String,
@@ -85,7 +85,8 @@ pub enum NetEvent {
 
 #[derive(Debug, Serialize, Deserialize)]
 struct OfferPayload {
-    code: String,
+    #[serde(default)]
+    password: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -250,14 +251,14 @@ async fn run_worker_loop(
                             pending = None;
                             let _ = event_tx.send(NetEvent::SessionClosed("Sessão encerrada.".to_owned()));
                         }
-                        Some(NetCommand::SendOffer { target_peer_id, adhoc_code }) => {
+                        Some(NetCommand::SendOffer { target_peer_id, password }) => {
                             if !validate_peer_id(&target_peer_id) {
                                 let _ = event_tx.send(NetEvent::Error(
                                     "ID do peer inválido (use 4 a 64 caracteres alfanuméricos, '-' ou '_').".to_owned(),
                                 ));
                                 continue;
                             }
-                            let sdp = serde_json::to_string(&OfferPayload { code: adhoc_code })
+                            let sdp = serde_json::to_string(&OfferPayload { password })
                                 .unwrap_or_default();
                             let msg = SignalingMessage::Offer {
                                 from: local_peer_id.clone(),
@@ -373,12 +374,13 @@ async fn handle_signaling_msg(
             if let Ok(payload) = serde_json::from_str::<OfferPayload>(&sdp) {
                 let _ = event_tx.send(NetEvent::IncomingOffer {
                     from,
-                    code: payload.code,
+                    password: payload.password,
                 });
             } else {
-                let _ = event_tx.send(NetEvent::Error(format!(
-                    "Solicitação malformada recebida de {from}"
-                )));
+                let _ = event_tx.send(NetEvent::IncomingOffer {
+                    from,
+                    password: None,
+                });
             }
         }
         SignalingMessage::Answer { from, sdp, .. } => {
@@ -760,6 +762,56 @@ impl Drop for HostVideoWorker {
     }
 }
 
+struct ClientVideoWorker {
+    pkt_tx: mpsc::SyncSender<(Vec<u8>, u64)>,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ClientVideoWorker {
+    fn spawn(event_tx: Sender<NetEvent>) -> Self {
+        let (pkt_tx, pkt_rx) = mpsc::sync_channel::<(Vec<u8>, u64)>(8);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop);
+
+        let handle = std::thread::Builder::new()
+            .name("zeropulse-client-video".into())
+            .spawn(move || {
+                let Ok(mut decoder) = OpenH264Decoder::new() else {
+                    return;
+                };
+                while !stop_clone.load(Ordering::Relaxed) {
+                    match pkt_rx.recv_timeout(Duration::from_millis(20)) {
+                        Ok((data, timestamp_us)) => {
+                            if let Ok(Some(frame)) = decoder.decode_packet_rgba(&data, timestamp_us)
+                            {
+                                let _ = event_tx.send(NetEvent::VideoFrame(frame));
+                            }
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+            })
+            .ok();
+
+        Self {
+            pkt_tx,
+            stop,
+            thread: handle,
+        }
+    }
+}
+
+impl Drop for ClientVideoWorker {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 fn run_active_session_loop(
     transport: &mut NetworkTransport,
     cipher: &mut SessionCipher,
@@ -813,8 +865,8 @@ fn run_active_session_loop(
         None
     };
 
-    let mut client_decoder = if role == HandshakeRole::Initiator {
-        OpenH264Decoder::new().ok()
+    let client_decoder = if role == HandshakeRole::Initiator {
+        Some(ClientVideoWorker::spawn(event_tx.clone()))
     } else {
         None
     };
@@ -940,12 +992,8 @@ fn run_active_session_loop(
                                     let _ = ev;
                                 }
                                 ProtocolMessage::MediaVideo(pkt) => {
-                                    if let Some(dec) = client_decoder.as_mut() {
-                                        if let Ok(Some(frame)) =
-                                            dec.decode_packet(&pkt.data, pkt.timestamp_us)
-                                        {
-                                            let _ = event_tx.send(NetEvent::VideoFrame(frame));
-                                        }
+                                    if let Some(worker) = &client_decoder {
+                                        let _ = worker.pkt_tx.try_send((pkt.data, pkt.timestamp_us));
                                     }
                                 }
                                 ProtocolMessage::MediaAudio(pkt)
@@ -1042,7 +1090,7 @@ fn init_host_capture(
     }
     let dup = DxgiDuplicator::new(0).ok()?;
     let cap = CaptureSession::new(dup, permissions, CaptureConfig::default()).ok()?;
-    let enc = OpenH264Encoder::new(1_800_000).ok()?;
+    let enc = OpenH264Encoder::new(1_200_000).ok()?;
     Some((cap, enc))
 }
 

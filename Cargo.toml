@@ -50,3 +50,4 @@ eframe = { version = "0.29", default-features = false, features = ["wgpu", "defa
 wgpu = "22"
 arboard = "3.4"
 windows-service = "0.7"
+cpal = "0.15"

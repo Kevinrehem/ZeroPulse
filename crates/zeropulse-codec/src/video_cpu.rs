@@ -89,6 +89,41 @@ impl OpenH264Decoder {
         Ok(Self { decoder })
     }
 
+    /// Decodes an H.264 Annex-B packet into an RGBA8 [`CapturedFrame`] without CPU R/B swapping.
+    pub fn decode_packet_rgba(
+        &mut self,
+        packet: &[u8],
+        timestamp_us: u64,
+    ) -> Result<Option<CapturedFrame>, CodecError> {
+        validate_compressed_packet(packet, MediaLimits::MAX_VIDEO_PACKET_BYTES)?;
+
+        let maybe_yuv = self
+            .decoder
+            .decode(packet)
+            .map_err(|e| CodecError::DecodeFailure(format!("OpenH264 decode failed: {e}")))?;
+
+        let Some(yuv) = maybe_yuv else {
+            return Ok(None);
+        };
+
+        let (width, height) = yuv.dimensions();
+        let width_u32 = width as u32;
+        let height_u32 = height as u32;
+        validate_frame_dimensions(width_u32, height_u32)?;
+
+        let stride = width * 4;
+        let mut rgba = vec![255u8; stride * height];
+        yuv.write_rgba8(&mut rgba);
+
+        Ok(Some(CapturedFrame {
+            width: width_u32,
+            height: height_u32,
+            stride: stride as u32,
+            timestamp_us,
+            data: rgba,
+        }))
+    }
+
     /// Decodes an H.264 Annex-B packet into a BGRA8 [`CapturedFrame`] if a frame is ready.
     pub fn decode_packet(
         &mut self,

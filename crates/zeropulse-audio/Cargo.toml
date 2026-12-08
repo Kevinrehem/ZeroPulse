@@ -9,6 +9,9 @@ authors.workspace = true
 zeropulse-core = { workspace = true }
 thiserror = { workspace = true }
 
+[target.'cfg(not(windows))'.dependencies]
+cpal = { workspace = true }
+
 [target.'cfg(windows)'.dependencies]
 windows-core = { workspace = true }
 windows = { workspace = true, features = [

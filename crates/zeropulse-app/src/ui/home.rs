@@ -8,7 +8,6 @@ use crate::session::{auto_format_peer_id_input, AppConfig};
 pub enum HomeAction {
     None,
     ConnectToPeer,
-    RegenerateCode,
     SimulateIncomingRequest,
     SaveAndReconnect,
 }
@@ -16,9 +15,8 @@ pub enum HomeAction {
 pub fn render_home(
     ui: &mut egui::Ui,
     device_id_hex: &str,
-    adhoc_code: &str,
     remote_peer_id: &mut String,
-    remote_code: &mut String,
+    remote_password: &mut String,
     config: &mut AppConfig,
     status_msg: &str,
 ) -> HomeAction {
@@ -45,37 +43,23 @@ pub fn render_home(
             ui.set_min_height(145.0);
             ui.label(egui::RichText::new("Este Dispositivo (Host)").strong().size(15.0));
             ui.label(
-                egui::RichText::new("Compartilhe seu ID e código para receber acesso")
+                egui::RichText::new("Compartilhe seu ID para receber acesso (com aceite ou senha)")
                     .color(TEXT_MUTED)
                     .small(),
             );
-            ui.add_space(8.0);
+            ui.add_space(12.0);
 
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new("ID:").color(TEXT_MUTED));
                 ui.label(
                     egui::RichText::new(device_id_hex)
                         .monospace()
-                        .size(16.0)
+                        .size(18.0)
+                        .color(ACCENT_BLUE)
                         .strong(),
                 );
                 if ui.button("Copiar").clicked() {
                     ui.ctx().copy_text(device_id_hex.to_owned());
-                }
-            });
-
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("Código:").color(TEXT_MUTED));
-                ui.label(
-                    egui::RichText::new(adhoc_code)
-                        .monospace()
-                        .size(16.0)
-                        .color(ACCENT_BLUE)
-                        .strong(),
-                );
-                if ui.button("Novo Código").clicked() {
-                    action = HomeAction::RegenerateCode;
                 }
             });
         });
@@ -88,7 +72,7 @@ pub fn render_home(
                     .size(15.0),
             );
             ui.label(
-                egui::RichText::new("Informe o ID e o código temporário do host remoto")
+                egui::RichText::new("Informe o ID do host (ou ID + senha não assistida)")
                     .color(TEXT_MUTED)
                     .small(),
             );
@@ -112,10 +96,11 @@ pub fn render_home(
                     }
                     ui.end_row();
 
-                    ui.label(egui::RichText::new("Código:").color(TEXT_MUTED));
+                    ui.label(egui::RichText::new("Senha:").color(TEXT_MUTED));
                     ui.add(
-                        egui::TextEdit::singleline(remote_code)
-                            .hint_text("6 dígitos")
+                        egui::TextEdit::singleline(remote_password)
+                            .password(true)
+                            .hint_text("Opcional (não assistido)")
                             .desired_width(180.0),
                     );
                     ui.end_row();

@@ -840,15 +840,71 @@ impl Drop for WasapiPlaybackBackend {
 }
 
 #[cfg(not(windows))]
-pub struct WasapiPlaybackBackend;
+pub struct WasapiPlaybackBackend {
+    buffer: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<f32>>>,
+    _stream: cpal::Stream,
+}
 
 #[cfg(not(windows))]
 impl WasapiPlaybackBackend {
     pub fn new() -> Result<Self, AudioBackendError> {
-        Err(AudioBackendError::DeviceError("non-Windows platform".into()))
+        use std::collections::VecDeque;
+        use std::sync::{Arc, Mutex};
+        use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+
+        let host = cpal::default_host();
+        let device = host
+            .default_output_device()
+            .ok_or_else(|| AudioBackendError::DeviceError("no default audio output device".into()))?;
+
+        let config = cpal::StreamConfig {
+            channels: OPUS_CHANNELS,
+            sample_rate: cpal::SampleRate(OPUS_SAMPLE_RATE),
+            buffer_size: cpal::BufferSize::Default,
+        };
+
+        let buffer: Arc<Mutex<VecDeque<f32>>> =
+            Arc::new(Mutex::new(VecDeque::with_capacity(OPUS_FRAME_SAMPLES * 4)));
+        let buf_clone = Arc::clone(&buffer);
+
+        let stream = device
+            .build_output_stream(
+                &config,
+                move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
+                    if let Ok(mut guard) = buf_clone.lock() {
+                        for sample in data.iter_mut() {
+                            *sample = guard.pop_front().unwrap_or(0.0);
+                        }
+                    } else {
+                        data.fill(0.0);
+                    }
+                },
+                |err| {
+                    eprintln!("ZeroPulse Linux audio stream error: {err}");
+                },
+                None,
+            )
+            .map_err(|e| AudioBackendError::DeviceError(format!("cpal build_output_stream failed: {e}")))?;
+
+        stream
+            .play()
+            .map_err(|e| AudioBackendError::DeviceError(format!("cpal stream.play failed: {e}")))?;
+
+        Ok(Self {
+            buffer,
+            _stream: stream,
+        })
     }
 
-    pub fn push_frame(&self, _frame: AudioFrame) {}
+    pub fn push_frame(&self, frame: AudioFrame) {
+        let max_pending = OPUS_FRAME_SAMPLES * 6;
+        if let Ok(mut guard) = self.buffer.lock() {
+            guard.extend(frame.samples);
+            while guard.len() > max_pending {
+                guard.drain(..OPUS_FRAME_SAMPLES);
+            }
+        }
+    }
 }
 
 #[cfg(not(windows))]
