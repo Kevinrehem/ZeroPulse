@@ -1,10 +1,10 @@
 FROM rust:1-bookworm AS builder
 WORKDIR /app
 
-COPY Cargo.toml Cargo.lock ./
+COPY Cargo.toml ./
 COPY crates ./crates
 
-RUN cargo build --release --locked -p zeropulse-server
+RUN cargo build --release -p zeropulse-server
 
 FROM debian:bookworm-slim
 LABEL org.opencontainers.image.source="https://github.com/Kevinrehem/ZeroPulse"
