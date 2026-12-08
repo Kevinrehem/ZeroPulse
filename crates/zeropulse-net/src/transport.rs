@@ -10,7 +10,7 @@ use tokio::net::UdpSocket;
 use zeropulse_core::{PlatformError, Transport};
 
 use crate::relay_client::RelayClient;
-use crate::{RelayPacket, DEFAULT_MAX_UDP_BYTES};
+use crate::DEFAULT_MAX_UDP_BYTES;
 
 /// Traffic priority classes over the E2EE tunnel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,10 +123,15 @@ impl Transport for NetworkTransport {
     fn send_bytes(&mut self, data: &[u8]) -> Result<(), PlatformError> {
         match &self.mode {
             TransportMode::DirectP2P { socket, peer_addr } => {
-                self.runtime
-                    .block_on(socket.send_to(data, *peer_addr))
-                    .map_err(|e| PlatformError::TransportFailure(e.to_string()))?;
-                Ok(())
+                match socket.try_send_to(data, *peer_addr) {
+                    Ok(_) => Ok(()),
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => self
+                        .runtime
+                        .block_on(socket.send_to(data, *peer_addr))
+                        .map(|_| ())
+                        .map_err(|e| PlatformError::TransportFailure(e.to_string())),
+                    Err(e) => Err(PlatformError::TransportFailure(e.to_string())),
+                }
             }
             TransportMode::Relay(client) => self
                 .runtime
@@ -144,22 +149,15 @@ impl Transport for NetworkTransport {
                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
                 Err(e) => Err(PlatformError::TransportFailure(e.to_string())),
             },
-            TransportMode::Relay(_) => {
-                // Non-blocking poll for Relay mode via try_recv on the underlying socket
-                if let TransportMode::Relay(client) = &self.mode {
-                    // Use a short non-blocking attempt via block_on(timeout(0))
-                    let res = self.runtime.block_on(tokio::time::timeout(
-                        Duration::from_millis(1),
-                        client.recv_opaque(),
-                    ));
-                    match res {
-                        Ok(Ok(pkt)) => Ok(Some(pkt)),
-                        Ok(Err(e)) => Err(PlatformError::TransportFailure(e.to_string())),
-                        Err(_) => Ok(None),
-                    }
-                } else {
-                    let _ = RelayPacket::decode(&[]);
-                    Ok(None)
+            TransportMode::Relay(client) => {
+                let res = self.runtime.block_on(tokio::time::timeout(
+                    Duration::from_micros(50),
+                    client.recv_opaque(),
+                ));
+                match res {
+                    Ok(Ok(pkt)) => Ok(Some(pkt)),
+                    Ok(Err(e)) => Err(PlatformError::TransportFailure(e.to_string())),
+                    Err(_) => Ok(None),
                 }
             }
         }

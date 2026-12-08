@@ -4,17 +4,18 @@ pub mod audio_panel;
 pub mod consent_modal;
 pub mod home;
 pub mod service_panel;
+pub mod theme;
 pub mod viewport;
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 use zeropulse_audio::WasapiAudioBackend;
 use zeropulse_capture::enumerate_monitors;
 use zeropulse_core::{
-    ControlMessage, HandshakeRole, Permission, ProtocolMessage, SessionMode, SessionPermissions,
-    SessionState,
+    CapturedFrame, ControlMessage, HandshakeRole, Permission, ProtocolMessage, SessionMode,
+    SessionPermissions, SessionState,
 };
 use zeropulse_net::validate_peer_id;
 
@@ -75,6 +76,10 @@ pub struct ZeroPulseApp {
     remote_monitor_count: usize,
     active_role: Option<HandshakeRole>,
     active_peer_id: String,
+    active_mode: String,
+    fps_frames: u32,
+    fps_window_start: Instant,
+    current_fps: f32,
     is_fullscreen: bool,
     shortcut_guard: GlobalShortcutGuard,
     audio_controller: Option<AppAudioController<WasapiAudioBackend>>,
@@ -84,7 +89,8 @@ pub struct ZeroPulseApp {
 }
 
 impl ZeroPulseApp {
-    pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        theme::apply_dark_theme(&cc.egui_ctx);
         let config_dir = app_config_dir();
         let config_path = config_dir.join("config.json");
         let config = AppConfig::load(&config_path);
@@ -116,6 +122,10 @@ impl ZeroPulseApp {
             remote_monitor_count: 1,
             active_role: None,
             active_peer_id: String::new(),
+            active_mode: String::new(),
+            fps_frames: 0,
+            fps_window_start: Instant::now(),
+            current_fps: 0.0,
             is_fullscreen: false,
             shortcut_guard: GlobalShortcutGuard::default(),
             audio_controller,
@@ -131,6 +141,7 @@ impl eframe::App for ZeroPulseApp {
         let focused = ctx.input(|i| i.focused);
         self.shortcut_guard.set_viewport_focused(focused);
 
+        let mut latest_video_frame: Option<CapturedFrame> = None;
         while let Some(ev) = self.network.as_ref().and_then(|n| n.try_recv()) {
             match ev {
                 NetEvent::Connecting(url) => {
@@ -160,6 +171,7 @@ impl eframe::App for ZeroPulseApp {
                     self.controller.reset(SessionMode::AdHoc);
                     self.active_role = None;
                     self.active_peer_id.clear();
+                    self.active_mode.clear();
                     self.status_msg = format!("Conexão recusada por {from}.");
                 }
                 NetEvent::SessionEstablished {
@@ -170,6 +182,10 @@ impl eframe::App for ZeroPulseApp {
                 } => {
                     self.active_role = Some(role);
                     self.active_peer_id = peer_id.clone();
+                    self.active_mode = mode.clone();
+                    self.fps_frames = 0;
+                    self.fps_window_start = Instant::now();
+                    self.current_fps = 0.0;
                     if !matches!(self.controller.state(), SessionState::Active { .. }) {
                         let _ = self.controller.begin_handshake();
                         let _ = self
@@ -177,12 +193,22 @@ impl eframe::App for ZeroPulseApp {
                             .accept_with_consent(ConsentSelection::default());
                         let _ = self.controller.update_permissions(permissions);
                     }
+                    if role == HandshakeRole::Responder {
+                        if let (Some(audio), Some(net)) = (&self.audio_controller, &self.network) {
+                            net.send(NetCommand::UpdateAudioConfig {
+                                muted: audio.is_muted(),
+                                pids: audio.selected_pids().iter().copied().collect(),
+                            });
+                        }
+                    }
                     self.status_msg = format!("Sessão E2EE ativa com {peer_id} ({mode}).");
                 }
+                NetEvent::PermissionsUpdated(permissions) => {
+                    let _ = self.controller.update_permissions(permissions);
+                }
                 NetEvent::VideoFrame(captured) => {
-                    if let Some(rs) = frame.wgpu_render_state() {
-                        self.viewport.upload_frame(rs, &captured);
-                    }
+                    self.fps_frames += 1;
+                    latest_video_frame = Some(captured);
                 }
                 NetEvent::RemoteMonitorCount(count) => {
                     self.remote_monitor_count = count.max(1);
@@ -191,7 +217,9 @@ impl eframe::App for ZeroPulseApp {
                     self.controller.reset(SessionMode::AdHoc);
                     self.active_role = None;
                     self.active_peer_id.clear();
+                    self.active_mode.clear();
                     self.remote_monitor_count = 1;
+                    self.current_fps = 0.0;
                     self.is_fullscreen = false;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
                     self.status_msg = msg;
@@ -200,6 +228,18 @@ impl eframe::App for ZeroPulseApp {
                     self.status_msg = err;
                 }
             }
+        }
+
+        if let Some(captured) = latest_video_frame {
+            if let Some(rs) = frame.wgpu_render_state() {
+                self.viewport.upload_frame(rs, &captured);
+            }
+        }
+        let fps_elapsed = self.fps_window_start.elapsed().as_secs_f32();
+        if fps_elapsed >= 1.0 {
+            self.current_fps = (self.fps_frames as f32) / fps_elapsed;
+            self.fps_frames = 0;
+            self.fps_window_start = Instant::now();
         }
         ctx.request_repaint_after(Duration::from_millis(16));
 
@@ -235,33 +275,112 @@ impl eframe::App for ZeroPulseApp {
             SessionState::Active { permissions, .. }
                 if self.active_role == Some(HandshakeRole::Responder) =>
             {
-                ui.heading("ZeroPulse — Sessão Host Ativa");
-                ui.add_space(8.0);
-                ui.group(|ui| {
-                    ui.label(format!("Cliente conectado: {}", self.active_peer_id));
-                    ui.label(format!(
-                        "Permissões: Tela={} | Controle={} | Área de Transf.={} | Arquivos={} | Áudio={}",
-                        if permissions.has(Permission::ViewScreen) { "Sim" } else { "Não" },
-                        if permissions.has(Permission::ControlInput) { "Sim" } else { "Não" },
-                        if permissions.has(Permission::Clipboard) { "Sim" } else { "Não" },
-                        if permissions.has(Permission::FileTransfer) { "Sim" } else { "Não" },
-                        if permissions.has(Permission::Audio) { "Sim" } else { "Não" },
-                    ));
-                    ui.add_space(8.0);
-                    if ui.button("Desconectar").clicked() {
-                        if let Some(net) = &self.network {
-                            net.send(NetCommand::Disconnect);
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    theme::card_frame().show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.heading(
+                                    egui::RichText::new("Sessão Host Ativa").size(20.0).strong(),
+                                );
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "Cliente conectado: {}",
+                                        self.active_peer_id
+                                    ))
+                                    .color(theme::TEXT_MUTED),
+                                );
+                            });
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.add(theme::danger_button("Desconectar")).clicked() {
+                                        if let Some(net) = &self.network {
+                                            net.send(NetCommand::Disconnect);
+                                        }
+                                        self.controller.reset(SessionMode::AdHoc);
+                                        self.active_role = None;
+                                        self.active_peer_id.clear();
+                                        self.active_mode.clear();
+                                        self.status_msg = "Sessão encerrada pelo host.".to_owned();
+                                    }
+                                    if !self.active_mode.is_empty() {
+                                        theme::badge(ui, &self.active_mode, theme::ACCENT_GREEN);
+                                    }
+                                },
+                            );
+                        });
+                    });
+
+                    ui.add_space(10.0);
+
+                    theme::card_frame().show(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new("Permissões em Tempo Real")
+                                .strong()
+                                .size(15.0),
+                        );
+                        ui.label(
+                            egui::RichText::new(
+                                "Altere o que o cliente pode acessar durante esta sessão",
+                            )
+                            .color(theme::TEXT_MUTED)
+                            .small(),
+                        );
+                        ui.add_space(6.0);
+
+                        let mut updated = permissions;
+                        let mut perm_changed = false;
+                        let items = [
+                            (Permission::ViewScreen, "Visualizar Tela"),
+                            (Permission::ControlInput, "Controlar Mouse e Teclado"),
+                            (Permission::Clipboard, "Área de Transferência"),
+                            (Permission::FileTransfer, "Transferência de Arquivos"),
+                            (Permission::Audio, "Transmissão de Áudio"),
+                        ];
+                        ui.horizontal_wrapped(|ui| {
+                            for (perm, label) in items {
+                                let mut checked = updated.has(perm);
+                                if ui.checkbox(&mut checked, label).changed() {
+                                    if checked {
+                                        updated.grant(perm);
+                                    } else {
+                                        updated.revoke(perm);
+                                    }
+                                    perm_changed = true;
+                                }
+                            }
+                        });
+
+                        if perm_changed {
+                            let _ = self.controller.update_permissions(updated);
+                            if let Some(net) = &self.network {
+                                net.send(NetCommand::UpdatePermissions(updated.bits()));
+                            }
                         }
-                        self.controller.reset(SessionMode::AdHoc);
-                        self.active_role = None;
-                        self.active_peer_id.clear();
-                        self.status_msg = "Sessão encerrada pelo host.".to_owned();
+                    });
+
+                    ui.add_space(10.0);
+                    if let Some(audio) = &mut self.audio_controller {
+                        if render_audio_panel(ui, audio) {
+                            if let Some(net) = &self.network {
+                                net.send(NetCommand::UpdateAudioConfig {
+                                    muted: audio.is_muted(),
+                                    pids: audio.selected_pids().iter().copied().collect(),
+                                });
+                            }
+                        }
+                    }
+
+                    if !self.status_msg.is_empty() {
+                        ui.add_space(10.0);
+                        theme::card_frame().show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                theme::badge(ui, "Status", theme::ACCENT_BLUE);
+                                ui.label(&self.status_msg);
+                            });
+                        });
                     }
                 });
-                if !self.status_msg.is_empty() {
-                    ui.add_space(8.0);
-                    ui.colored_label(egui::Color32::LIGHT_BLUE, &self.status_msg);
-                }
             }
             SessionState::Active { permissions, .. } => {
                 let action = render_viewport(
@@ -272,6 +391,8 @@ impl eframe::App for ZeroPulseApp {
                     self.remote_monitor_count,
                     self.controller.active_monitor_index(),
                     self.is_fullscreen,
+                    self.current_fps,
+                    &self.active_mode,
                 );
                 match action {
                     ViewportAction::None => {}
@@ -330,15 +451,16 @@ impl eframe::App for ZeroPulseApp {
                 }
             }
             _ => {
-                match render_home(
-                    ui,
-                    &self.device_id_display,
-                    &self.adhoc_code,
-                    &mut self.remote_peer_id,
-                    &mut self.remote_code,
-                    &mut self.config,
-                    &self.status_msg,
-                ) {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    match render_home(
+                        ui,
+                        &self.device_id_display,
+                        &self.adhoc_code,
+                        &mut self.remote_peer_id,
+                        &mut self.remote_code,
+                        &mut self.config,
+                        &self.status_msg,
+                    ) {
                     HomeAction::None => {}
                     HomeAction::RegenerateCode => {
                         self.adhoc_code = generate_adhoc_code();
@@ -443,6 +565,7 @@ impl eframe::App for ZeroPulseApp {
                     let _ = &self.unattended_path;
                     let _ = &self.unattended_password_input;
                 }
+                });
             }
         });
 

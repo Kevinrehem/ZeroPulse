@@ -165,6 +165,32 @@ pub fn egui_key_to_scancode(key: eframe::egui::Key) -> Option<u32> {
     }
 }
 
+/// Coalesces consecutive [`InputEvent::MouseMove`] events while preserving ordering
+/// relative to clicks, wheel, and keyboard events.
+pub fn coalesce_input_events(events: Vec<InputEvent>) -> Vec<InputEvent> {
+    let mut out = Vec::with_capacity(events.len());
+    let mut pending_move: Option<InputEvent> = None;
+
+    for ev in events {
+        match ev {
+            InputEvent::MouseMove { .. } => {
+                pending_move = Some(ev);
+            }
+            other => {
+                if let Some(mv) = pending_move.take() {
+                    out.push(mv);
+                }
+                out.push(other);
+            }
+        }
+    }
+
+    if let Some(mv) = pending_move {
+        out.push(mv);
+    }
+    out
+}
+
 /// Captures `egui` pointer and keyboard events within `viewport_rect` and converts
 /// them into protocol [`InputEvent`]s normalized to `(remote_w, remote_h)`.
 pub fn capture_viewport_input_events(
@@ -230,7 +256,7 @@ pub fn capture_viewport_input_events(
         }
     }
 
-    out
+    coalesce_input_events(out)
 }
 
 /// Abstraction over OS input injection for unit/integration testing.
@@ -404,5 +430,37 @@ impl GlobalShortcutGuard {
 
     pub fn is_active(&self) -> bool {
         self.active
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coalesces_consecutive_mouse_moves_around_clicks() {
+        let raw = vec![
+            InputEvent::MouseMove { x: 10, y: 10 },
+            InputEvent::MouseMove { x: 20, y: 20 },
+            InputEvent::MouseMove { x: 30, y: 30 },
+            InputEvent::MouseButton {
+                button: 0,
+                pressed: true,
+            },
+            InputEvent::MouseMove { x: 40, y: 40 },
+            InputEvent::MouseMove { x: 50, y: 50 },
+        ];
+        let coalesced = coalesce_input_events(raw);
+        assert_eq!(
+            coalesced,
+            vec![
+                InputEvent::MouseMove { x: 30, y: 30 },
+                InputEvent::MouseButton {
+                    button: 0,
+                    pressed: true,
+                },
+                InputEvent::MouseMove { x: 50, y: 50 },
+            ]
+        );
     }
 }

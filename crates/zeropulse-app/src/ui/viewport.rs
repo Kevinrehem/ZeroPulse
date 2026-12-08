@@ -6,6 +6,7 @@ use eframe::egui;
 use eframe::egui_wgpu::RenderState;
 use zeropulse_core::{CapturedFrame, InputEvent, Permission, SessionPermissions};
 
+use super::theme::{badge, danger_button, ACCENT_AMBER, ACCENT_BLUE, ACCENT_GREEN, TEXT_MUTED};
 use crate::input::capture_viewport_input_events;
 
 /// Manages a persistent `wgpu::Texture` registered with `egui_wgpu` for zero-copy-to-CPU BGRA8 uploads.
@@ -109,6 +110,7 @@ pub enum ViewportAction {
     DropFiles(Vec<PathBuf>),
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_viewport(
     ctx: &egui::Context,
     ui: &mut egui::Ui,
@@ -117,13 +119,26 @@ pub fn render_viewport(
     monitor_count: usize,
     active_monitor: usize,
     is_fullscreen: bool,
+    fps: f32,
+    connection_mode: &str,
 ) -> ViewportAction {
     let mut action = ViewportAction::None;
 
-    ui.horizontal(|ui| {
-        ui.label("Sessão Ativa");
+    ui.horizontal_wrapped(|ui| {
+        ui.label(egui::RichText::new("ZeroPulse").strong());
+        if !connection_mode.is_empty() {
+            badge(ui, connection_mode, ACCENT_GREEN);
+        }
+        badge(ui, &format!("{fps:.0} FPS"), ACCENT_BLUE);
+        if !permissions.has(Permission::ControlInput) {
+            badge(ui, "Somente Leitura", ACCENT_AMBER);
+        }
+        if permissions.has(Permission::Audio) {
+            badge(ui, "Áudio", ACCENT_GREEN);
+        }
+
         ui.separator();
-        ui.label("Monitor:");
+        ui.label(egui::RichText::new("Monitor:").color(TEXT_MUTED));
         for idx in 0..monitor_count.max(1) {
             if ui
                 .selectable_label(idx == active_monitor, format!("#{}", idx + 1))
@@ -132,35 +147,55 @@ pub fn render_viewport(
                 action = ViewportAction::SwitchMonitor(idx);
             }
         }
-        ui.separator();
-        let fs_label = if is_fullscreen { "Sair da Tela Cheia" } else { "Tela Cheia" };
-        if ui.button(fs_label).clicked() {
-            action = ViewportAction::ToggleFullscreen;
-        }
-        if ui
-            .add_enabled(
-                permissions.has(Permission::ControlInput),
-                egui::Button::new("Ctrl+Alt+Del (SAS)"),
-            )
-            .clicked()
-        {
-            action = ViewportAction::SendSas;
-        }
-        if ui.button("Desconectar").clicked() {
-            action = ViewportAction::Disconnect;
-        }
+
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.add(danger_button("Desconectar")).clicked() {
+                action = ViewportAction::Disconnect;
+            }
+            if ui
+                .add_enabled(
+                    permissions.has(Permission::ControlInput),
+                    egui::Button::new("Ctrl+Alt+Del (SAS)"),
+                )
+                .clicked()
+            {
+                action = ViewportAction::SendSas;
+            }
+            let fs_label = if is_fullscreen {
+                "Sair da Tela Cheia"
+            } else {
+                "Tela Cheia"
+            };
+            if ui.button(fs_label).clicked() {
+                action = ViewportAction::ToggleFullscreen;
+            }
+        });
     });
 
     ui.separator();
 
-    let viewport_rect = if let Some((tex_id, size)) = viewport.texture_id() {
+    let viewport_rect = if !permissions.has(Permission::ViewScreen) {
+        ui.centered_and_justified(|ui| {
+            ui.label(
+                egui::RichText::new("Visualização de tela desativada pelo host.")
+                    .color(TEXT_MUTED)
+                    .size(16.0),
+            );
+        })
+        .response
+        .rect
+    } else if let Some((tex_id, size)) = viewport.texture_id() {
         let available = ui.available_size();
         let scale = (available.x / size.x).min(available.y / size.y).min(1.0);
         let display_size = size * scale.max(0.1);
         ui.image((tex_id, display_size)).rect
     } else {
         ui.centered_and_justified(|ui| {
-            ui.label("Aguardando fluxo de vídeo remoto (wgpu 60+ FPS)...");
+            ui.label(
+                egui::RichText::new("Aguardando fluxo de vídeo remoto (wgpu)...")
+                    .color(TEXT_MUTED)
+                    .size(15.0),
+            );
         })
         .response
         .rect

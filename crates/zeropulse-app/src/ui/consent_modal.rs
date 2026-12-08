@@ -2,6 +2,7 @@
 
 use eframe::egui;
 
+use super::theme::{danger_button, primary_button, TEXT_MUTED};
 use crate::session::ConsentSelection;
 
 pub enum ConsentAction {
@@ -22,20 +23,31 @@ pub fn render_consent_modal(
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .show(ctx, |ui| {
-            ui.label(format!("O dispositivo '{requester_id}' está solicitando acesso a esta máquina."));
+            ui.set_min_width(340.0);
+            ui.label(
+                egui::RichText::new(format!(
+                    "O dispositivo '{requester_id}' está solicitando acesso a esta máquina."
+                ))
+                .strong(),
+            );
             ui.add_space(6.0);
-            ui.label("Conceder permissões:");
+            ui.label(
+                egui::RichText::new("Conceder permissões iniciais (ajustáveis durante a sessão):")
+                    .color(TEXT_MUTED)
+                    .small(),
+            );
+            ui.add_space(4.0);
             ui.checkbox(&mut selection.view_screen, "Visualizar Tela");
             ui.checkbox(&mut selection.control_input, "Controlar Mouse e Teclado");
             ui.checkbox(&mut selection.clipboard, "Sincronizar Área de Transferência");
             ui.checkbox(&mut selection.file_transfer, "Transferência de Arquivos");
             ui.checkbox(&mut selection.audio, "Transmissão de Áudio");
-            ui.add_space(10.0);
+            ui.add_space(12.0);
             ui.horizontal(|ui| {
-                if ui.button("Aceitar").clicked() {
+                if ui.add(primary_button("Aceitar")).clicked() {
                     action = ConsentAction::Accepted(*selection);
                 }
-                if ui.button("Recusar").clicked() {
+                if ui.add(danger_button("Recusar")).clicked() {
                     action = ConsentAction::Rejected;
                 }
             });

@@ -160,20 +160,308 @@ impl<B: AudioBackend> AudioCapture for AudioSessionManager<B> {
     }
 }
 
+const OPUS_SAMPLE_RATE: u32 = 48_000;
+const OPUS_CHANNELS: u16 = 2;
+const OPUS_FRAME_SAMPLES: usize = 960 * 2;
+const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
+
+#[cfg(windows)]
+struct CaptureStreamHandle {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    rx: std::sync::mpsc::Receiver<AudioFrame>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(windows)]
+impl Drop for CaptureStreamHandle {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 /// Windows WASAPI backend supporting both global loopback and Windows 10 2004+ / 11
 /// `AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK`.
 #[cfg(windows)]
 pub struct WasapiAudioBackend {
-    active_pids: Vec<u32>,
-    global_active: bool,
+    pid_streams: std::collections::HashMap<u32, CaptureStreamHandle>,
+    global_stream: Option<CaptureStreamHandle>,
 }
 
 #[cfg(windows)]
 impl WasapiAudioBackend {
     pub fn new() -> Self {
         Self {
-            active_pids: Vec::new(),
-            global_active: false,
+            pid_streams: std::collections::HashMap::new(),
+            global_stream: None,
+        }
+    }
+
+    fn target_wave_format() -> windows::Win32::Media::Audio::WAVEFORMATEX {
+        windows::Win32::Media::Audio::WAVEFORMATEX {
+            wFormatTag: WAVE_FORMAT_IEEE_FLOAT,
+            nChannels: OPUS_CHANNELS,
+            nSamplesPerSec: OPUS_SAMPLE_RATE,
+            nAvgBytesPerSec: OPUS_SAMPLE_RATE * (OPUS_CHANNELS as u32) * 4,
+            nBlockAlign: OPUS_CHANNELS * 4,
+            wBitsPerSample: 32,
+            cbSize: 0,
+        }
+    }
+
+    fn pump_capture_client(
+        client: windows::Win32::Media::Audio::IAudioClient,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        tx: std::sync::mpsc::SyncSender<AudioFrame>,
+    ) -> Result<(), AudioBackendError> {
+        use std::sync::atomic::Ordering;
+        use std::time::{Duration, Instant};
+        use windows::Win32::Media::Audio::{IAudioCaptureClient, AUDCLNT_BUFFERFLAGS_SILENT};
+
+        // SAFETY: `client` is already initialized on this MTA thread.
+        let capture: IAudioCaptureClient = unsafe { client.GetService() }.map_err(|e| {
+            AudioBackendError::DeviceError(format!("GetService(IAudioCaptureClient) failed: {e}"))
+        })?;
+
+        unsafe { client.Start() }
+            .map_err(|e| AudioBackendError::DeviceError(format!("IAudioClient::Start failed: {e}")))?;
+
+        let mut acc: Vec<f32> = Vec::with_capacity(OPUS_FRAME_SAMPLES * 2);
+        let start = Instant::now();
+
+        while !stop.load(Ordering::Relaxed) {
+            let mut read_any = false;
+            loop {
+                let packet_frames = unsafe { capture.GetNextPacketSize() }.unwrap_or(0);
+                if packet_frames == 0 {
+                    break;
+                }
+                read_any = true;
+                let mut data_ptr: *mut u8 = std::ptr::null_mut();
+                let mut num_frames: u32 = 0;
+                let mut flags: u32 = 0;
+                let hr = unsafe {
+                    capture.GetBuffer(
+                        &mut data_ptr,
+                        &mut num_frames,
+                        &mut flags,
+                        None,
+                        None,
+                    )
+                };
+                if hr.is_err() {
+                    break;
+                }
+
+                let sample_count = (num_frames as usize) * (OPUS_CHANNELS as usize);
+                if (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0 || data_ptr.is_null() {
+                    acc.resize(acc.len() + sample_count, 0.0);
+                } else {
+                    // SAFETY: `data_ptr` points to `num_frames` stereo f32 frames until ReleaseBuffer.
+                    let slice = unsafe {
+                        std::slice::from_raw_parts(data_ptr as *const f32, sample_count)
+                    };
+                    acc.extend_from_slice(slice);
+                }
+                let _ = unsafe { capture.ReleaseBuffer(num_frames) };
+
+                while acc.len() >= OPUS_FRAME_SAMPLES {
+                    let samples: Vec<f32> = acc.drain(..OPUS_FRAME_SAMPLES).collect();
+                    let frame = AudioFrame {
+                        sample_rate: OPUS_SAMPLE_RATE,
+                        channels: OPUS_CHANNELS,
+                        timestamp_us: start.elapsed().as_micros() as u64,
+                        samples,
+                    };
+                    let _ = tx.try_send(frame);
+                }
+            }
+
+            if !read_any {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        let _ = unsafe { client.Stop() };
+        Ok(())
+    }
+
+    fn spawn_global_capture() -> Result<CaptureStreamHandle, AudioBackendError> {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::{mpsc, Arc};
+        use windows::Win32::Media::Audio::{
+            eConsole, eRender, IAudioClient, IMMDeviceEnumerator, MMDeviceEnumerator,
+            AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
+            AUDCLNT_STREAMFLAGS_LOOPBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+        };
+        use windows::Win32::System::Com::{
+            CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
+        };
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop);
+        let (frame_tx, frame_rx) = mpsc::sync_channel::<AudioFrame>(24);
+        let (init_tx, init_rx) = mpsc::sync_channel::<Result<(), AudioBackendError>>(1);
+
+        let handle = std::thread::Builder::new()
+            .name("zeropulse-wasapi-global".into())
+            .spawn(move || {
+                let com_hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+                struct ComGuard(bool);
+                impl Drop for ComGuard {
+                    fn drop(&mut self) {
+                        if self.0 {
+                            unsafe { CoUninitialize() };
+                        }
+                    }
+                }
+                let _com = ComGuard(com_hr.is_ok());
+
+                let init_res = (|| -> Result<IAudioClient, AudioBackendError> {
+                    let enumerator: IMMDeviceEnumerator =
+                        unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.map_err(
+                            |e| {
+                                AudioBackendError::DeviceError(format!(
+                                    "MMDeviceEnumerator failed: {e}"
+                                ))
+                            },
+                        )?;
+                    let device = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }
+                        .map_err(|e| {
+                            AudioBackendError::DeviceError(format!(
+                                "GetDefaultAudioEndpoint failed: {e}"
+                            ))
+                        })?;
+                    let client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None) }
+                        .map_err(|e| {
+                            AudioBackendError::DeviceError(format!(
+                                "Activate(IAudioClient) failed: {e}"
+                            ))
+                        })?;
+                    let fmt = Self::target_wave_format();
+                    let flags = AUDCLNT_STREAMFLAGS_LOOPBACK
+                        | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+                        | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+                    unsafe {
+                        client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 200_000, 0, &fmt, None)
+                    }
+                    .map_err(|e| {
+                        AudioBackendError::DeviceError(format!(
+                            "IAudioClient::Initialize(global loopback) failed: {e}"
+                        ))
+                    })?;
+                    Ok(client)
+                })();
+
+                match init_res {
+                    Ok(client) => {
+                        let _ = init_tx.send(Ok(()));
+                        let _ = Self::pump_capture_client(client, stop_clone, frame_tx);
+                    }
+                    Err(err) => {
+                        let _ = init_tx.send(Err(err));
+                    }
+                }
+            })
+            .map_err(|e| AudioBackendError::DeviceError(format!("spawn failed: {e}")))?;
+
+        match init_rx.recv() {
+            Ok(Ok(())) => Ok(CaptureStreamHandle {
+                stop,
+                rx: frame_rx,
+                thread: Some(handle),
+            }),
+            Ok(Err(e)) => {
+                let _ = handle.join();
+                Err(e)
+            }
+            Err(_) => {
+                let _ = handle.join();
+                Err(AudioBackendError::DeviceError(
+                    "WASAPI global capture thread terminated during init".into(),
+                ))
+            }
+        }
+    }
+
+    fn spawn_process_capture(pid: u32) -> Result<CaptureStreamHandle, AudioBackendError> {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::{mpsc, Arc};
+        use windows::Win32::Media::Audio::{
+            AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK,
+        };
+        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop);
+        let (frame_tx, frame_rx) = mpsc::sync_channel::<AudioFrame>(24);
+        let (init_tx, init_rx) = mpsc::sync_channel::<Result<(), AudioBackendError>>(1);
+
+        let handle = std::thread::Builder::new()
+            .name(format!("zeropulse-wasapi-pid-{pid}"))
+            .spawn(move || {
+                let com_hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+                struct ComGuard(bool);
+                impl Drop for ComGuard {
+                    fn drop(&mut self) {
+                        if self.0 {
+                            unsafe { CoUninitialize() };
+                        }
+                    }
+                }
+                let _com = ComGuard(com_hr.is_ok());
+
+                let init_res = (|| -> Result<windows::Win32::Media::Audio::IAudioClient, AudioBackendError> {
+                    let client = Self::activate_process_loopback_client(pid)?;
+                    let fmt = Self::target_wave_format();
+                    unsafe {
+                        client.Initialize(
+                            AUDCLNT_SHAREMODE_SHARED,
+                            AUDCLNT_STREAMFLAGS_LOOPBACK,
+                            200_000,
+                            0,
+                            &fmt,
+                            None,
+                        )
+                    }
+                    .map_err(|e| {
+                        AudioBackendError::DeviceError(format!(
+                            "IAudioClient::Initialize(process loopback) failed: {e}"
+                        ))
+                    })?;
+                    Ok(client)
+                })();
+
+                match init_res {
+                    Ok(client) => {
+                        let _ = init_tx.send(Ok(()));
+                        let _ = Self::pump_capture_client(client, stop_clone, frame_tx);
+                    }
+                    Err(err) => {
+                        let _ = init_tx.send(Err(err));
+                    }
+                }
+            })
+            .map_err(|e| AudioBackendError::DeviceError(format!("spawn failed: {e}")))?;
+
+        match init_rx.recv() {
+            Ok(Ok(())) => Ok(CaptureStreamHandle {
+                stop,
+                rx: frame_rx,
+                thread: Some(handle),
+            }),
+            Ok(Err(e)) => {
+                let _ = handle.join();
+                Err(e)
+            }
+            Err(_) => {
+                let _ = handle.join();
+                Err(AudioBackendError::DeviceError(
+                    "WASAPI process capture thread terminated during init".into(),
+                ))
+            }
         }
     }
 
@@ -188,6 +476,23 @@ impl WasapiAudioBackend {
     }
 
     fn activate_process_loopback_mta(pid: u32) -> Result<(), AudioBackendError> {
+        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+        let com_hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        struct ComGuard(bool);
+        impl Drop for ComGuard {
+            fn drop(&mut self) {
+                if self.0 {
+                    unsafe { CoUninitialize() };
+                }
+            }
+        }
+        let _com = ComGuard(com_hr.is_ok());
+        Self::activate_process_loopback_client(pid).map(|_| ())
+    }
+
+    fn activate_process_loopback_client(
+        pid: u32,
+    ) -> Result<windows::Win32::Media::Audio::IAudioClient, AudioBackendError> {
         use windows::core::{implement, IUnknown, Interface, HSTRING, PWSTR};
         use windows::Win32::Foundation::{CloseHandle, E_NOINTERFACE, HANDLE, WAIT_OBJECT_0};
         use windows::Win32::Media::Audio::{
@@ -199,22 +504,9 @@ impl WasapiAudioBackend {
             VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
         };
         use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
-        use windows::Win32::System::Com::{
-            CoInitializeEx, CoTaskMemAlloc, CoUninitialize, BLOB, COINIT_MULTITHREADED,
-        };
+        use windows::Win32::System::Com::{CoTaskMemAlloc, BLOB};
         use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForSingleObject};
         use windows::Win32::System::Variant::VT_BLOB;
-
-        let com_hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-        struct ComGuard(bool);
-        impl Drop for ComGuard {
-            fn drop(&mut self) {
-                if self.0 {
-                    unsafe { CoUninitialize() };
-                }
-            }
-        }
-        let _com = ComGuard(com_hr.is_ok());
 
         struct EventGuard(HANDLE);
         impl Drop for EventGuard {
@@ -318,12 +610,12 @@ impl WasapiAudioBackend {
                 "activation returned {hr:?}"
             )));
         }
-        let _client: IAudioClient = activated
+        let client: IAudioClient = activated
             .ok_or_else(|| AudioBackendError::DeviceError("activated interface null".into()))?
             .cast()
             .map_err(|e| AudioBackendError::DeviceError(format!("cast IAudioClient failed: {e}")))?;
 
-        Ok(())
+        Ok(client)
     }
 }
 
@@ -337,29 +629,226 @@ impl Default for WasapiAudioBackend {
 #[cfg(windows)]
 impl AudioBackend for WasapiAudioBackend {
     fn start_process_loopback(&mut self, pid: u32) -> Result<(), AudioBackendError> {
-        Self::activate_process_loopback(pid)?;
-        if !self.active_pids.contains(&pid) {
-            self.active_pids.push(pid);
+        if self.pid_streams.contains_key(&pid) {
+            return Ok(());
         }
+        self.global_stream = None;
+        let stream = Self::spawn_process_capture(pid)?;
+        self.pid_streams.insert(pid, stream);
         Ok(())
     }
 
     fn start_global_loopback(&mut self) -> Result<(), AudioBackendError> {
-        self.global_active = true;
+        if self.global_stream.is_some() {
+            return Ok(());
+        }
+        self.pid_streams.clear();
+        self.global_stream = Some(Self::spawn_global_capture()?);
         Ok(())
     }
 
     fn stop_pid(&mut self, pid: u32) {
-        self.active_pids.retain(|&p| p != pid);
+        self.pid_streams.remove(&pid);
     }
 
-    fn read_pid_frame(&mut self, _pid: u32) -> Result<Option<AudioFrame>, AudioBackendError> {
-        Ok(None)
+    fn read_pid_frame(&mut self, pid: u32) -> Result<Option<AudioFrame>, AudioBackendError> {
+        let Some(stream) = self.pid_streams.get(&pid) else {
+            return Ok(None);
+        };
+        Ok(stream.rx.try_recv().ok())
     }
 
     fn read_global_frame(&mut self) -> Result<Option<AudioFrame>, AudioBackendError> {
-        Ok(None)
+        let Some(stream) = &self.global_stream else {
+            return Ok(None);
+        };
+        Ok(stream.rx.try_recv().ok())
     }
+}
+
+/// Low-latency Windows WASAPI audio playback backend for the receiving Client.
+#[cfg(windows)]
+pub struct WasapiPlaybackBackend {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    tx: std::sync::mpsc::SyncSender<AudioFrame>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(windows)]
+impl WasapiPlaybackBackend {
+    pub fn new() -> Result<Self, AudioBackendError> {
+        use std::collections::VecDeque;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{mpsc, Arc};
+        use std::time::Duration;
+        use windows::Win32::Media::Audio::{
+            eConsole, eRender, IAudioClient, IAudioRenderClient, IMMDeviceEnumerator,
+            MMDeviceEnumerator, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
+            AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+        };
+        use windows::Win32::System::Com::{
+            CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
+        };
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop);
+        let (tx, rx) = mpsc::sync_channel::<AudioFrame>(24);
+        let (init_tx, init_rx) = mpsc::sync_channel::<Result<(), AudioBackendError>>(1);
+
+        let handle = std::thread::Builder::new()
+            .name("zeropulse-wasapi-playback".into())
+            .spawn(move || {
+                let com_hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+                struct ComGuard(bool);
+                impl Drop for ComGuard {
+                    fn drop(&mut self) {
+                        if self.0 {
+                            unsafe { CoUninitialize() };
+                        }
+                    }
+                }
+                let _com = ComGuard(com_hr.is_ok());
+
+                let init_res = (|| -> Result<(IAudioClient, IAudioRenderClient, u32), AudioBackendError> {
+                    let enumerator: IMMDeviceEnumerator =
+                        unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.map_err(
+                            |e| {
+                                AudioBackendError::DeviceError(format!(
+                                    "MMDeviceEnumerator failed: {e}"
+                                ))
+                            },
+                        )?;
+                    let device = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }
+                        .map_err(|e| {
+                            AudioBackendError::DeviceError(format!(
+                                "GetDefaultAudioEndpoint failed: {e}"
+                            ))
+                        })?;
+                    let client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None) }
+                        .map_err(|e| {
+                            AudioBackendError::DeviceError(format!(
+                                "Activate(IAudioClient) failed: {e}"
+                            ))
+                        })?;
+                    let fmt = WasapiAudioBackend::target_wave_format();
+                    let flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+                        | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+                    unsafe {
+                        client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 600_000, 0, &fmt, None)
+                    }
+                    .map_err(|e| {
+                        AudioBackendError::DeviceError(format!(
+                            "IAudioClient::Initialize(playback) failed: {e}"
+                        ))
+                    })?;
+                    let buffer_frames = unsafe { client.GetBufferSize() }.map_err(|e| {
+                        AudioBackendError::DeviceError(format!("GetBufferSize failed: {e}"))
+                    })?;
+                    let render: IAudioRenderClient =
+                        unsafe { client.GetService() }.map_err(|e| {
+                            AudioBackendError::DeviceError(format!(
+                                "GetService(IAudioRenderClient) failed: {e}"
+                            ))
+                        })?;
+                    unsafe { client.Start() }.map_err(|e| {
+                        AudioBackendError::DeviceError(format!("IAudioClient::Start failed: {e}"))
+                    })?;
+                    Ok((client, render, buffer_frames))
+                })();
+
+                let (client, render, buffer_frames) = match init_res {
+                    Ok(v) => {
+                        let _ = init_tx.send(Ok(()));
+                        v
+                    }
+                    Err(err) => {
+                        let _ = init_tx.send(Err(err));
+                        return;
+                    }
+                };
+
+                let mut pending: VecDeque<f32> = VecDeque::with_capacity(OPUS_FRAME_SAMPLES * 4);
+                let max_pending = OPUS_FRAME_SAMPLES * 6;
+
+                while !stop_clone.load(Ordering::Relaxed) {
+                    while let Ok(frame) = rx.try_recv() {
+                        pending.extend(frame.samples);
+                        while pending.len() > max_pending {
+                            pending.drain(..OPUS_FRAME_SAMPLES);
+                        }
+                    }
+
+                    let available_frames = pending.len() / (OPUS_CHANNELS as usize);
+                    if available_frames > 0 {
+                        let padding = unsafe { client.GetCurrentPadding() }.unwrap_or(buffer_frames);
+                        let free_frames = buffer_frames.saturating_sub(padding) as usize;
+                        let to_write = available_frames.min(free_frames);
+                        if to_write > 0 {
+                            if let Ok(ptr) = unsafe { render.GetBuffer(to_write as u32) } {
+                                let sample_count = to_write * (OPUS_CHANNELS as usize);
+                                // SAFETY: `ptr` points to `to_write` stereo f32 frames until ReleaseBuffer.
+                                let out = unsafe {
+                                    std::slice::from_raw_parts_mut(ptr as *mut f32, sample_count)
+                                };
+                                for dst in out.iter_mut() {
+                                    *dst = pending.pop_front().unwrap_or(0.0);
+                                }
+                                let _ = unsafe { render.ReleaseBuffer(to_write as u32, 0) };
+                            }
+                        }
+                    }
+
+                    std::thread::sleep(Duration::from_millis(4));
+                }
+
+                let _ = unsafe { client.Stop() };
+            })
+            .map_err(|e| AudioBackendError::DeviceError(format!("spawn failed: {e}")))?;
+
+        match init_rx.recv() {
+            Ok(Ok(())) => Ok(Self {
+                stop,
+                tx,
+                thread: Some(handle),
+            }),
+            Ok(Err(e)) => {
+                let _ = handle.join();
+                Err(e)
+            }
+            Err(_) => {
+                let _ = handle.join();
+                Err(AudioBackendError::DeviceError(
+                    "WASAPI playback thread terminated during init".into(),
+                ))
+            }
+        }
+    }
+
+    pub fn push_frame(&self, frame: AudioFrame) {
+        let _ = self.tx.try_send(frame);
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WasapiPlaybackBackend {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub struct WasapiPlaybackBackend;
+
+#[cfg(not(windows))]
+impl WasapiPlaybackBackend {
+    pub fn new() -> Result<Self, AudioBackendError> {
+        Err(AudioBackendError::DeviceError("non-Windows platform".into()))
+    }
+
+    pub fn push_frame(&self, _frame: AudioFrame) {}
 }
 
 #[cfg(not(windows))]

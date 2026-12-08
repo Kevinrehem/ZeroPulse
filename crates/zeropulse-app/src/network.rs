@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -9,18 +10,21 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use tokio::net::{lookup_host, UdpSocket};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
+use zeropulse_audio::WasapiPlaybackBackend;
 use zeropulse_capture::{enumerate_monitors, CaptureConfig, CaptureSession, DxgiDuplicator};
-use zeropulse_codec::{OpenH264Decoder, OpenH264Encoder};
+use zeropulse_codec::{OpenH264Decoder, OpenH264Encoder, OpusCodec, OpusConfig};
 use zeropulse_core::{
-    CapturedFrame, ControlMessage, DeviceIdentity, EphemeralHandshake, Frame, HandshakeMessage,
-    HandshakeRole, MediaPacket, MessageType, Permission, ProtocolMessage, ScreenCapture,
-    SessionCipher, SessionPermissions, Transport, VideoEncoder,
+    CapturedFrame, ControlMessage, DeviceIdentity, EncodedVideoChunk, EphemeralHandshake, Frame,
+    HandshakeMessage, HandshakeRole, MediaPacket, MessageType, Permission, ProtocolMessage,
+    ScreenCapture, SessionCipher, SessionPermissions, Transport, VideoEncoder,
 };
 use zeropulse_net::{
-    discover_reflexive_addr, hex_decode_16, punch_hole, validate_peer_id, NetworkTransport,
-    RelayClient, SignalingClient, SignalingMessage, TransportMode,
+    discover_reflexive_addr, hex_decode_16, punch_hole, validate_peer_id, ChannelPriority,
+    NetworkTransport, PrioritizedMux, RelayClient, SignalingClient, SignalingMessage,
+    TransportMode,
 };
 
+use crate::audio::AppAudioController;
 #[cfg(windows)]
 use crate::input::{GatedInputHandler, Win32InputInjector};
 use crate::session::AppConfig;
@@ -44,6 +48,11 @@ pub enum NetCommand {
         peer_id: String,
     },
     SessionProtocol(ProtocolMessage),
+    UpdatePermissions(u32),
+    UpdateAudioConfig {
+        muted: bool,
+        pids: Vec<u32>,
+    },
     Disconnect,
 }
 
@@ -67,6 +76,7 @@ pub enum NetEvent {
         role: HandshakeRole,
         permissions: SessionPermissions,
     },
+    PermissionsUpdated(SessionPermissions),
     VideoFrame(CapturedFrame),
     RemoteMonitorCount(usize),
     SessionClosed(String),
@@ -95,6 +105,8 @@ struct PendingSession {
 
 enum SessionThreadCmd {
     Send(ProtocolMessage),
+    UpdatePermissions(u32),
+    UpdateAudioConfig { muted: bool, pids: Vec<u32> },
     Disconnect,
 }
 
@@ -219,6 +231,16 @@ async fn run_worker_loop(
                         Some(NetCommand::SessionProtocol(msg)) => {
                             if let Some(tx) = &active_session_tx {
                                 let _ = tx.send(SessionThreadCmd::Send(msg));
+                            }
+                        }
+                        Some(NetCommand::UpdatePermissions(bitmask)) => {
+                            if let Some(tx) = &active_session_tx {
+                                let _ = tx.send(SessionThreadCmd::UpdatePermissions(bitmask));
+                            }
+                        }
+                        Some(NetCommand::UpdateAudioConfig { muted, pids }) => {
+                            if let Some(tx) = &active_session_tx {
+                                let _ = tx.send(SessionThreadCmd::UpdateAudioConfig { muted, pids });
                             }
                         }
                         Some(NetCommand::Disconnect) => {
@@ -635,28 +657,146 @@ fn spawn_active_session_thread(
     });
 }
 
+enum VideoWorkerCmd {
+    SetEnabled(bool),
+    SwitchMonitor(usize),
+}
+
+struct HostVideoWorker {
+    cmd_tx: Sender<VideoWorkerCmd>,
+    chunk_rx: Receiver<EncodedVideoChunk>,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl HostVideoWorker {
+    fn spawn(initial_enabled: bool) -> Self {
+        let (cmd_tx, cmd_rx) = mpsc::channel::<VideoWorkerCmd>();
+        let (chunk_tx, chunk_rx) = mpsc::sync_channel::<EncodedVideoChunk>(2);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop);
+
+        let handle = std::thread::Builder::new()
+            .name("zeropulse-host-video".into())
+            .spawn(move || {
+                let mut enabled = initial_enabled;
+                let mut capture_pair: Option<(CaptureSession<DxgiDuplicator>, OpenH264Encoder)> =
+                    if enabled {
+                        init_host_capture(SessionPermissions::all())
+                    } else {
+                        None
+                    };
+                let mut last_keyframe = Instant::now();
+                let mut last_capture = Instant::now();
+
+                while !stop_clone.load(Ordering::Relaxed) {
+                    while let Ok(cmd) = cmd_rx.try_recv() {
+                        match cmd {
+                            VideoWorkerCmd::SetEnabled(on) => {
+                                enabled = on;
+                                if enabled && capture_pair.is_none() {
+                                    capture_pair = init_host_capture(SessionPermissions::all());
+                                    last_keyframe = Instant::now();
+                                } else if !enabled {
+                                    capture_pair = None;
+                                }
+                            }
+                            VideoWorkerCmd::SwitchMonitor(idx) => {
+                                if let Some((cap, enc)) = capture_pair.as_mut() {
+                                    let _ = cap.switch_monitor(idx);
+                                    enc.force_keyframe();
+                                    last_keyframe = Instant::now();
+                                }
+                            }
+                        }
+                    }
+
+                    if !enabled {
+                        std::thread::sleep(Duration::from_millis(16));
+                        continue;
+                    }
+
+                    if let Some((cap, enc)) = capture_pair.as_mut() {
+                        if last_capture.elapsed() < Duration::from_millis(16) {
+                            std::thread::sleep(Duration::from_millis(2));
+                            continue;
+                        }
+                        last_capture = Instant::now();
+
+                        if last_keyframe.elapsed() >= Duration::from_secs(2) {
+                            enc.force_keyframe();
+                            last_keyframe = Instant::now();
+                        }
+
+                        if let Ok(Some(frame)) = cap.capture_frame(16) {
+                            if let Ok(chunk) = enc.encode(&frame) {
+                                if !chunk.data.is_empty() {
+                                    let _ = chunk_tx.try_send(chunk);
+                                }
+                            }
+                        }
+                    } else {
+                        std::thread::sleep(Duration::from_millis(16));
+                    }
+                }
+            })
+            .ok();
+
+        Self {
+            cmd_tx,
+            chunk_rx,
+            stop,
+            thread: handle,
+        }
+    }
+}
+
+impl Drop for HostVideoWorker {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 fn run_active_session_loop(
     transport: &mut NetworkTransport,
     cipher: &mut SessionCipher,
     role: HandshakeRole,
-    permissions: SessionPermissions,
+    initial_permissions: SessionPermissions,
     cmd_rx: &Receiver<SessionThreadCmd>,
     event_tx: &Sender<NetEvent>,
 ) {
+    let mut permissions = initial_permissions;
     let mut next_msg_id: u32 = 1;
     let mut reassembler = ChunkReassembler::default();
-    let mut last_keyframe = Instant::now();
-    let mut last_capture = Instant::now();
+    let mut mux = PrioritizedMux::new(128, Duration::ZERO);
+    let mut audio_seq: u64 = 0;
 
-    let mut host_capture = if role == HandshakeRole::Responder {
+    let host_video = if role == HandshakeRole::Responder {
         let count = enumerate_monitors().map(|m| m.len()).unwrap_or(1).max(1) as u32;
-        let _ = send_e2ee_protocol(
-            transport,
+        enqueue_e2ee_protocol(
+            &mut mux,
             cipher,
             &mut next_msg_id,
             &ProtocolMessage::Control(ControlMessage::MonitorCount { count }),
         );
-        init_host_capture(permissions)
+        Some(HostVideoWorker::spawn(permissions.has(Permission::ViewScreen)))
+    } else {
+        None
+    };
+
+    let mut host_audio = if role == HandshakeRole::Responder {
+        AppAudioController::new_wasapi(SessionPermissions::all()).ok()
+    } else {
+        None
+    };
+
+    let mut opus = OpusCodec::new(OpusConfig::default()).ok();
+
+    let client_playback = if role == HandshakeRole::Initiator {
+        WasapiPlaybackBackend::new().ok()
     } else {
         None
     };
@@ -680,27 +820,58 @@ fn run_active_session_loop(
     };
 
     loop {
+        let mut did_work = false;
+
         while let Ok(cmd) = cmd_rx.try_recv() {
+            did_work = true;
             match cmd {
                 SessionThreadCmd::Send(msg) => {
                     if let ProtocolMessage::Control(ControlMessage::MonitorSwitch {
                         monitor_index,
                     }) = &msg
                     {
-                        if let Some((cap, enc)) = host_capture.as_mut() {
-                            let _ = cap.switch_monitor(*monitor_index as usize);
-                            enc.force_keyframe();
+                        if let Some(worker) = &host_video {
+                            let _ = worker
+                                .cmd_tx
+                                .send(VideoWorkerCmd::SwitchMonitor(*monitor_index as usize));
                         }
                     }
-                    let _ = send_e2ee_protocol(transport, cipher, &mut next_msg_id, &msg);
+                    enqueue_e2ee_protocol(&mut mux, cipher, &mut next_msg_id, &msg);
+                }
+                SessionThreadCmd::UpdatePermissions(bitmask) => {
+                    if role == HandshakeRole::Responder {
+                        permissions = SessionPermissions::from_bits_truncate(bitmask);
+                        if let Some(worker) = &host_video {
+                            let _ = worker.cmd_tx.send(VideoWorkerCmd::SetEnabled(
+                                permissions.has(Permission::ViewScreen),
+                            ));
+                        }
+                        enqueue_e2ee_protocol(
+                            &mut mux,
+                            cipher,
+                            &mut next_msg_id,
+                            &ProtocolMessage::Control(ControlMessage::PermissionUpdate { bitmask }),
+                        );
+                        let _ = event_tx.send(NetEvent::PermissionsUpdated(permissions));
+                    }
+                }
+                SessionThreadCmd::UpdateAudioConfig { muted, pids } => {
+                    if let Some(audio) = host_audio.as_mut() {
+                        audio.set_muted(muted);
+                        let _ = audio.refresh_processes();
+                        let _ = audio.set_selected_pids(&pids);
+                    }
                 }
                 SessionThreadCmd::Disconnect => {
-                    let _ = send_e2ee_protocol(
-                        transport,
+                    enqueue_e2ee_protocol(
+                        &mut mux,
                         cipher,
                         &mut next_msg_id,
                         &ProtocolMessage::Control(ControlMessage::Disconnect { reason_code: 0 }),
                     );
+                    while let Some((_, pkt)) = mux.poll_next(Instant::now()) {
+                        let _ = transport.send_bytes(&pkt);
+                    }
                     return;
                 }
             }
@@ -709,6 +880,7 @@ fn run_active_session_loop(
         loop {
             match transport.recv_bytes() {
                 Ok(Some(packet)) => {
+                    did_work = true;
                     if let Some(assembled) = reassembler.push(&packet) {
                         if let Some(msg) = decrypt_e2ee_protocol(cipher, &assembled) {
                             match msg {
@@ -728,9 +900,29 @@ fn run_active_session_loop(
                                 ProtocolMessage::Control(ControlMessage::MonitorSwitch {
                                     monitor_index,
                                 }) => {
-                                    if let Some((cap, enc)) = host_capture.as_mut() {
-                                        let _ = cap.switch_monitor(monitor_index as usize);
-                                        enc.force_keyframe();
+                                    if let Some(worker) = &host_video {
+                                        let _ = worker.cmd_tx.send(VideoWorkerCmd::SwitchMonitor(
+                                            monitor_index as usize,
+                                        ));
+                                    }
+                                    #[cfg(windows)]
+                                    if let Some(m) = enumerate_monitors()
+                                        .ok()
+                                        .and_then(|ms| ms.into_iter().nth(monitor_index as usize))
+                                    {
+                                        if let Some(handler) = &mut host_input {
+                                            handler.set_screen_dimensions(m.width, m.height);
+                                        }
+                                    }
+                                }
+                                ProtocolMessage::Control(ControlMessage::PermissionUpdate {
+                                    bitmask,
+                                }) => {
+                                    if role == HandshakeRole::Initiator {
+                                        permissions =
+                                            SessionPermissions::from_bits_truncate(bitmask);
+                                        let _ = event_tx
+                                            .send(NetEvent::PermissionsUpdated(permissions));
                                     }
                                 }
                                 ProtocolMessage::Control(ControlMessage::SendSas) => {
@@ -756,6 +948,19 @@ fn run_active_session_loop(
                                         }
                                     }
                                 }
+                                ProtocolMessage::MediaAudio(pkt)
+                                    if permissions.has(Permission::Audio) =>
+                                {
+                                    if let (Some(dec), Some(pb)) =
+                                        (opus.as_mut(), client_playback.as_ref())
+                                    {
+                                        if let Ok(frame) =
+                                            dec.decode(&pkt.data, pkt.timestamp_us)
+                                        {
+                                            pb.push_frame(frame);
+                                        }
+                                    }
+                                }
                                 _ => {}
                             }
                         }
@@ -766,31 +971,62 @@ fn run_active_session_loop(
             }
         }
 
-        if let Some((cap, enc)) = host_capture.as_mut() {
-            if last_capture.elapsed() >= Duration::from_millis(33) {
-                last_capture = Instant::now();
-                if last_keyframe.elapsed() >= Duration::from_secs(2) {
-                    enc.force_keyframe();
-                    last_keyframe = Instant::now();
-                }
-                if let Ok(Some(frame)) = cap.capture_frame(16) {
-                    if let Ok(chunk) = enc.encode(&frame) {
-                        if !chunk.data.is_empty() {
-                            let pkt = ProtocolMessage::MediaVideo(MediaPacket {
-                                sequence: chunk.sequence,
-                                timestamp_us: chunk.timestamp_us,
-                                keyframe: chunk.keyframe,
-                                data: chunk.data,
-                            });
-                            let _ = send_e2ee_protocol(transport, cipher, &mut next_msg_id, &pkt);
+        if let Some(worker) = &host_video {
+            let mut latest_chunk: Option<EncodedVideoChunk> = None;
+            while let Ok(chunk) = worker.chunk_rx.try_recv() {
+                latest_chunk = Some(chunk);
+            }
+            if let Some(chunk) = latest_chunk {
+                did_work = true;
+                let pkt = ProtocolMessage::MediaVideo(MediaPacket {
+                    sequence: chunk.sequence,
+                    timestamp_us: chunk.timestamp_us,
+                    keyframe: chunk.keyframe,
+                    data: chunk.data,
+                });
+                enqueue_e2ee_protocol(&mut mux, cipher, &mut next_msg_id, &pkt);
+            }
+        }
+
+        if permissions.has(Permission::Audio) {
+            if let (Some(audio), Some(enc)) = (host_audio.as_mut(), opus.as_mut()) {
+                for _ in 0..4 {
+                    match audio.poll_audio(permissions) {
+                        Ok(Some(frame)) => {
+                            if let Ok(encoded) = enc.encode(&frame) {
+                                did_work = true;
+                                let pkt = ProtocolMessage::MediaAudio(MediaPacket {
+                                    sequence: audio_seq,
+                                    timestamp_us: frame.timestamp_us,
+                                    keyframe: true,
+                                    data: encoded,
+                                });
+                                audio_seq = audio_seq.wrapping_add(1);
+                                enqueue_e2ee_protocol(&mut mux, cipher, &mut next_msg_id, &pkt);
+                            }
                         }
+                        _ => break,
                     }
                 }
-            } else {
-                std::thread::sleep(Duration::from_millis(2));
             }
-        } else {
-            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        // Send all high-priority Control/Input chunks immediately, and burst up to 8 media
+        // chunks per tick so large keyframes never starve incoming input or recv_bytes.
+        let mut media_sent = 0usize;
+        while let Some((prio, pkt)) = mux.poll_next(Instant::now()) {
+            did_work = true;
+            let _ = transport.send_bytes(&pkt);
+            if prio == ChannelPriority::RealtimeMedia {
+                media_sent += 1;
+                if media_sent >= 8 {
+                    break;
+                }
+            }
+        }
+
+        if !did_work {
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
 }
@@ -803,24 +1039,38 @@ fn init_host_capture(
     }
     let dup = DxgiDuplicator::new(0).ok()?;
     let cap = CaptureSession::new(dup, permissions, CaptureConfig::default()).ok()?;
-    let enc = OpenH264Encoder::new(1_200_000).ok()?;
+    let enc = OpenH264Encoder::new(2_500_000).ok()?;
     Some((cap, enc))
 }
 
-fn send_e2ee_protocol(
-    transport: &mut NetworkTransport,
+fn message_priority(msg: &ProtocolMessage) -> ChannelPriority {
+    match msg {
+        ProtocolMessage::Control(_) | ProtocolMessage::Input(_) | ProtocolMessage::KeepAlive => {
+            ChannelPriority::Control
+        }
+        ProtocolMessage::Clipboard(_)
+        | ProtocolMessage::ClipboardImage(_)
+        | ProtocolMessage::FileTransfer(_) => ChannelPriority::Reliable,
+        ProtocolMessage::MediaVideo(_) | ProtocolMessage::MediaAudio(_) => {
+            ChannelPriority::RealtimeMedia
+        }
+    }
+}
+
+fn enqueue_e2ee_protocol(
+    mux: &mut PrioritizedMux,
     cipher: &mut SessionCipher,
     next_msg_id: &mut u32,
     msg: &ProtocolMessage,
-) -> Result<(), String> {
-    let encoded_frame = msg
-        .to_frame()
-        .and_then(|f| f.encode())
-        .map_err(|e| e.to_string())?;
-    let encrypted = cipher
-        .encrypt(E2EE_AAD, &encoded_frame)
-        .map_err(|e| e.to_string())?;
+) {
+    let Ok(encoded_frame) = msg.to_frame().and_then(|f| f.encode()) else {
+        return;
+    };
+    let Ok(encrypted) = cipher.encrypt(E2EE_AAD, &encoded_frame) else {
+        return;
+    };
 
+    let prio = message_priority(msg);
     let msg_id = *next_msg_id;
     *next_msg_id = next_msg_id.wrapping_add(1);
 
@@ -832,12 +1082,8 @@ fn send_e2ee_protocol(
         packet.extend_from_slice(&(idx as u16).to_be_bytes());
         packet.extend_from_slice(&total.to_be_bytes());
         packet.extend_from_slice(chunk);
-        transport.send_bytes(&packet).map_err(|e| e.to_string())?;
-        if total > 1 {
-            std::thread::sleep(Duration::from_micros(250));
-        }
+        mux.enqueue(prio, packet);
     }
-    Ok(())
 }
 
 fn decrypt_e2ee_protocol(cipher: &mut SessionCipher, encrypted: &[u8]) -> Option<ProtocolMessage> {

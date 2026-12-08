@@ -156,7 +156,7 @@ fn openh264_encode_decode_roundtrip() {
     let width = 64u32;
     let height = 64u32;
     let mut data = vec![0u8; (width * height * 4) as usize];
-    for px in data.chunks_exact_mut(4) {
+    for px in data.as_chunks_mut::<4>().0 {
         px[0] = 40;
         px[1] = 120;
         px[2] = 200;

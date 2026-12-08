@@ -281,8 +281,10 @@ mod tests {
 
     #[test]
     fn app_config_rejects_invalid_signaling_url() {
-        let mut cfg = AppConfig::default();
-        cfg.signaling_url = "http://zeropulse.dungeoneer.app:8089".to_owned();
+        let mut cfg = AppConfig {
+            signaling_url: "http://zeropulse.dungeoneer.app:8089".to_owned(),
+            ..Default::default()
+        };
         assert!(cfg.validate_signaling_url().is_err());
         cfg.signaling_url = "ws://".to_owned();
         assert!(cfg.validate_signaling_url().is_err());
