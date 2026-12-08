@@ -7,11 +7,11 @@ use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use zeropulse_core::storage::{protect_local_secret, unprotect_local_secret, write_secret_file};
 use zeropulse_core::{
-    ControlMessage, DeviceIdentity, Permission, PermissionError, ProtocolMessage, SessionMode,
-    SessionPermissions, SessionState, SessionStateMachine,
+    ControlMessage, DeviceId, DeviceIdentity, Permission, PermissionError, ProtocolMessage,
+    SessionMode, SessionPermissions, SessionState, SessionStateMachine,
 };
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AppConfig {
     pub signaling_url: String,
     pub relay_addr: String,
@@ -22,10 +22,46 @@ impl Default for AppConfig {
     fn default() -> Self {
         let download_dir = std::env::temp_dir().join("ZeroPulseDownloads");
         Self {
-            signaling_url: "wss://127.0.0.1:8443/ws".to_owned(),
-            relay_addr: "127.0.0.1:3478".to_owned(),
+            signaling_url: "ws://zeropulse.dungeoneer.app:8089".to_owned(),
+            relay_addr: "zeropulse.dungeoneer.app:3478".to_owned(),
             download_dir,
         }
+    }
+}
+
+impl AppConfig {
+    /// Loads configuration from JSON on disk, falling back to `Default` when missing or malformed.
+    pub fn load(path: &Path) -> Self {
+        let Ok(raw) = fs::read_to_string(path) else {
+            return Self::default();
+        };
+        serde_json::from_str(&raw).unwrap_or_default()
+    }
+
+    /// Validates that `signaling_url` uses `ws://` or `wss://` and has a non-empty host.
+    pub fn validate_signaling_url(&self) -> Result<(), String> {
+        let trimmed = self.signaling_url.trim();
+        let rest = trimmed
+            .strip_prefix("ws://")
+            .or_else(|| trimmed.strip_prefix("wss://"))
+            .ok_or_else(|| "Signaling URL must start with ws:// or wss://".to_owned())?;
+        if rest.is_empty() || rest.starts_with('/') {
+            return Err("Signaling URL must include a host".to_owned());
+        }
+        Ok(())
+    }
+
+    /// Persists configuration as pretty JSON using a temporary file + rename.
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let json = serde_json::to_string_pretty(self)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let tmp_path = path.with_extension("json.tmp");
+        fs::write(&tmp_path, json)?;
+        fs::rename(&tmp_path, path)?;
+        Ok(())
     }
 }
 
@@ -81,6 +117,30 @@ pub fn generate_adhoc_code() -> String {
     format!("{num:06}")
 }
 
+/// Derives a deterministic 10-digit numeric peer ID from a `DeviceId`.
+///
+/// Returns `(wire_id, display_id)` where `wire_id` is `"0000000000"` (10 digits)
+/// and `display_id` is formatted as `"0 000 000 000"`.
+pub fn format_numeric_device_id(device_id: &DeviceId) -> (String, String) {
+    let mut bytes = [0u8; 8];
+    bytes.copy_from_slice(&device_id.0[..8]);
+    let num = u64::from_be_bytes(bytes) % 10_000_000_000;
+    let wire = format!("{num:010}");
+    let display = format!(
+        "{} {} {} {}",
+        &wire[0..1],
+        &wire[1..4],
+        &wire[4..7],
+        &wire[7..10]
+    );
+    (wire, display)
+}
+
+/// Strips whitespace from a user-entered peer ID (e.g. `"4 829 103 456"` -> `"4829103456"`).
+pub fn normalize_peer_id(raw: &str) -> String {
+    raw.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
 /// Loads an existing locally-protected `Ed25519` identity or generates and persists a new one.
 pub fn load_or_create_identity(path: &Path) -> DeviceIdentity {
     if let Ok(ciphertext) = fs::read(path) {
@@ -118,6 +178,12 @@ impl SessionController {
 
     pub fn state(&self) -> SessionState {
         self.state_machine.state()
+    }
+
+    /// Resets the session state machine back to `Idle` for subsequent connections.
+    pub fn reset(&mut self, mode: SessionMode) {
+        self.state_machine = SessionStateMachine::new(mode);
+        self.active_monitor_index = 0;
     }
 
     pub fn active_permissions(&self) -> SessionPermissions {
@@ -180,5 +246,64 @@ impl SessionController {
                 .state_machine
                 .authorize_message(&ProtocolMessage::Control(ControlMessage::SendSas)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn app_config_defaults_and_roundtrip() {
+        let cfg = AppConfig::default();
+        assert_eq!(cfg.signaling_url, "ws://zeropulse.dungeoneer.app:8089");
+        assert_eq!(cfg.relay_addr, "zeropulse.dungeoneer.app:3478");
+        assert!(cfg.validate_signaling_url().is_ok());
+
+        let dir = std::env::temp_dir().join(format!(
+            "zeropulse_cfg_test_{}",
+            generate_adhoc_code()
+        ));
+        let path = dir.join("config.json");
+        let custom = AppConfig {
+            signaling_url: "wss://example.com/ws".to_owned(),
+            relay_addr: "example.com:3478".to_owned(),
+            download_dir: dir.join("dl"),
+        };
+        custom.save(&path).expect("save config");
+        let loaded = AppConfig::load(&path);
+        assert_eq!(loaded, custom);
+
+        fs::write(&path, "{not valid json").expect("write corrupt");
+        assert_eq!(AppConfig::load(&path), AppConfig::default());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn app_config_rejects_invalid_signaling_url() {
+        let mut cfg = AppConfig::default();
+        cfg.signaling_url = "http://zeropulse.dungeoneer.app:8089".to_owned();
+        assert!(cfg.validate_signaling_url().is_err());
+        cfg.signaling_url = "ws://".to_owned();
+        assert!(cfg.validate_signaling_url().is_err());
+    }
+
+    #[test]
+    fn numeric_device_id_and_normalization() {
+        let id = DeviceId([0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let (wire, display) = format_numeric_device_id(&id);
+        assert_eq!(wire.len(), 10);
+        assert!(wire.chars().all(|c| c.is_ascii_digit()));
+        assert_eq!(display.len(), 13);
+        assert_eq!(normalize_peer_id(&display), wire);
+    }
+
+    #[test]
+    fn session_controller_reset_returns_to_idle() {
+        let mut ctrl = SessionController::new(SessionMode::AdHoc, 2);
+        ctrl.begin_handshake().expect("handshake");
+        ctrl.reset(SessionMode::AdHoc);
+        assert_eq!(ctrl.state(), SessionState::Idle);
+        assert_eq!(ctrl.active_monitor_index(), 0);
     }
 }

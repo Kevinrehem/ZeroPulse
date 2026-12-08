@@ -9,6 +9,7 @@ pub enum HomeAction {
     ConnectToPeer,
     RegenerateCode,
     SimulateIncomingRequest,
+    SaveAndReconnect,
 }
 
 pub fn render_home(
@@ -78,6 +79,9 @@ pub fn render_home(
                 ui.label("Relay Address:");
                 ui.text_edit_singleline(&mut config.relay_addr);
             });
+            if ui.button("Save & Reconnect").clicked() {
+                action = HomeAction::SaveAndReconnect;
+            }
         });
 
     if !status_msg.is_empty() {

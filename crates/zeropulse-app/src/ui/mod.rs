@@ -6,19 +6,25 @@ pub mod home;
 pub mod service_panel;
 pub mod viewport;
 
+use std::sync::Arc;
+use std::time::Duration;
+
 use eframe::egui;
 use zeropulse_audio::WasapiAudioBackend;
 use zeropulse_capture::enumerate_monitors;
 use zeropulse_core::{
     ControlMessage, ProtocolMessage, SessionMode, SessionPermissions, SessionState,
 };
+use zeropulse_net::validate_peer_id;
 
 use crate::audio::AppAudioController;
 use crate::input::GlobalShortcutGuard;
+use crate::network::{NetCommand, NetEvent, NetworkWorker};
 #[cfg(windows)]
 use crate::service::{request_uac_install, uninstall_service};
 use crate::session::{
-    generate_adhoc_code, load_or_create_identity, AppConfig, ConsentSelection, SessionController,
+    format_numeric_device_id, generate_adhoc_code, load_or_create_identity, normalize_peer_id,
+    AppConfig, ConsentSelection, SessionController,
 };
 use crate::unattended::UnattendedAuthenticator;
 use audio_panel::render_audio_panel;
@@ -52,11 +58,13 @@ fn app_config_dir() -> std::path::PathBuf {
 }
 
 pub struct ZeroPulseApp {
-    device_id_hex: String,
+    device_id_display: String,
     adhoc_code: String,
     remote_peer_id: String,
     remote_code: String,
     config: AppConfig,
+    config_path: std::path::PathBuf,
+    network: Option<NetworkWorker>,
     status_msg: String,
     controller: SessionController,
     consent_selection: ConsentSelection,
@@ -75,22 +83,27 @@ pub struct ZeroPulseApp {
 impl ZeroPulseApp {
     pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
         let config_dir = app_config_dir();
+        let config_path = config_dir.join("config.json");
+        let config = AppConfig::load(&config_path);
         let identity_path = config_dir.join("identity.dpapi");
-        let identity = load_or_create_identity(&identity_path);
-        let device_id_hex = identity.device_id().short_hex();
+        let identity = Arc::new(load_or_create_identity(&identity_path));
+        let (wire_id, device_id_display) = format_numeric_device_id(&identity.device_id());
         let monitor_count = enumerate_monitors().map(|m| m.len()).unwrap_or(1).max(1);
         let audio_controller =
             AppAudioController::new_wasapi(SessionPermissions::all()).ok();
         let unattended_path = config_dir.join("unattended.dpapi");
         let unattended_auth =
             UnattendedAuthenticator::load_dpapi(&unattended_path).unwrap_or_default();
+        let network = NetworkWorker::spawn(Arc::clone(&identity), wire_id, config.clone()).ok();
 
         Self {
-            device_id_hex,
+            device_id_display,
             adhoc_code: generate_adhoc_code(),
             remote_peer_id: String::new(),
             remote_code: String::new(),
-            config: AppConfig::default(),
+            config,
+            config_path,
+            network,
             status_msg: String::new(),
             controller: SessionController::new(SessionMode::AdHoc, monitor_count),
             consent_selection: ConsentSelection::default(),
@@ -113,19 +126,77 @@ impl eframe::App for ZeroPulseApp {
         let focused = ctx.input(|i| i.focused);
         self.shortcut_guard.set_viewport_focused(focused);
 
+        while let Some(ev) = self.network.as_ref().and_then(|n| n.try_recv()) {
+            match ev {
+                NetEvent::Connecting(url) => {
+                    self.status_msg = format!("Connecting to signaling server {url}...");
+                }
+                NetEvent::Registered { url, .. } => {
+                    self.status_msg =
+                        format!("Online (ID: {}) at {}", self.device_id_display, url);
+                }
+                NetEvent::IncomingOffer { from, code } => {
+                    if code.trim() == self.adhoc_code {
+                        let _ = self.controller.begin_handshake();
+                        self.incoming_peer = from.clone();
+                        self.show_consent_modal = true;
+                        self.status_msg = format!("Incoming connection request from {from}...");
+                    } else {
+                        if let Some(net) = &self.network {
+                            net.send(NetCommand::RejectOffer {
+                                peer_id: from.clone(),
+                            });
+                        }
+                        self.status_msg =
+                            format!("Rejected connection from {from}: invalid ad-hoc code.");
+                    }
+                }
+                NetEvent::OfferRejected { from } => {
+                    self.controller.reset(SessionMode::AdHoc);
+                    self.status_msg = format!("Connection rejected by {from}.");
+                }
+                NetEvent::SessionEstablished { peer_id, mode } => {
+                    if !matches!(self.controller.state(), SessionState::Active { .. }) {
+                        let _ = self.controller.begin_handshake();
+                        let _ = self
+                            .controller
+                            .accept_with_consent(ConsentSelection::default());
+                    }
+                    self.status_msg = format!("E2EE session active with {peer_id} ({mode}).");
+                }
+                NetEvent::SessionClosed(msg) => {
+                    self.controller.reset(SessionMode::AdHoc);
+                    self.status_msg = msg;
+                }
+                NetEvent::Error(err) => {
+                    self.status_msg = err;
+                }
+            }
+        }
+        ctx.request_repaint_after(Duration::from_millis(100));
+
         if self.show_consent_modal {
             match render_consent_modal(ctx, &self.incoming_peer, &mut self.consent_selection) {
                 ConsentAction::Pending => {}
                 ConsentAction::Accepted(sel) => {
                     let _ = self.controller.begin_handshake();
                     let _ = self.controller.accept_with_consent(sel);
+                    if let Some(net) = &self.network {
+                        net.send(NetCommand::AcceptOffer {
+                            peer_id: self.incoming_peer.clone(),
+                            permissions_bitmask: sel.to_permissions().bits(),
+                        });
+                    }
                     self.show_consent_modal = false;
-                    self.status_msg = "Session accepted and active.".to_owned();
+                    self.status_msg = "Session accepted. Establishing E2EE tunnel...".to_owned();
                 }
                 ConsentAction::Rejected => {
-                    let _ = self
-                        .controller
-                        .handle_control(&ControlMessage::Disconnect { reason_code: 403 });
+                    if let Some(net) = &self.network {
+                        net.send(NetCommand::RejectOffer {
+                            peer_id: self.incoming_peer.clone(),
+                        });
+                    }
+                    self.controller.reset(SessionMode::AdHoc);
                     self.show_consent_modal = false;
                     self.status_msg = "Session request rejected.".to_owned();
                 }
@@ -155,9 +226,10 @@ impl eframe::App for ZeroPulseApp {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.is_fullscreen));
                     }
                     ViewportAction::Disconnect => {
-                        let _ = self
-                            .controller
-                            .handle_control(&ControlMessage::Disconnect { reason_code: 0 });
+                        if let Some(net) = &self.network {
+                            net.send(NetCommand::Disconnect);
+                        }
+                        self.controller.reset(SessionMode::AdHoc);
                     }
                     ViewportAction::SendSas => {
                         match self.controller.handle_control(&ControlMessage::SendSas) {
@@ -183,7 +255,7 @@ impl eframe::App for ZeroPulseApp {
             _ => {
                 match render_home(
                     ui,
-                    &self.device_id_hex,
+                    &self.device_id_display,
                     &self.adhoc_code,
                     &mut self.remote_peer_id,
                     &mut self.remote_code,
@@ -195,12 +267,22 @@ impl eframe::App for ZeroPulseApp {
                         self.adhoc_code = generate_adhoc_code();
                     }
                     HomeAction::ConnectToPeer => {
-                        if self.remote_peer_id.trim().is_empty() {
-                            self.status_msg = "Enter a remote Peer ID.".to_owned();
+                        let target = normalize_peer_id(&self.remote_peer_id);
+                        if !validate_peer_id(&target) {
+                            self.status_msg =
+                                "Enter a valid Peer ID (e.g. 10-digit ID).".to_owned();
+                        } else if self.remote_code.trim().is_empty() {
+                            self.status_msg = "Enter the remote Ad-Hoc Code.".to_owned();
                         } else {
+                            if let Some(net) = &self.network {
+                                net.send(NetCommand::SendOffer {
+                                    target_peer_id: target.clone(),
+                                    adhoc_code: self.remote_code.trim().to_owned(),
+                                });
+                            }
                             self.status_msg = format!(
                                 "Connecting to {} via {}...",
-                                self.remote_peer_id, self.config.signaling_url
+                                target, self.config.signaling_url
                             );
                         }
                     }
@@ -211,6 +293,19 @@ impl eframe::App for ZeroPulseApp {
                             self.remote_peer_id.clone()
                         };
                         self.show_consent_modal = true;
+                    }
+                    HomeAction::SaveAndReconnect => {
+                        if let Err(err) = self.config.validate_signaling_url() {
+                            self.status_msg = err;
+                        } else if let Err(err) = self.config.save(&self.config_path) {
+                            self.status_msg = format!("Failed to save config: {err}");
+                        } else if let Some(net) = &self.network {
+                            net.send(NetCommand::Reconnect(self.config.clone()));
+                            self.status_msg = format!(
+                                "Saved config. Reconnecting to {}...",
+                                self.config.signaling_url
+                            );
+                        }
                     }
                 }
 
