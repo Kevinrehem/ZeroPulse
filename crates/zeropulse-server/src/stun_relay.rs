@@ -114,16 +114,28 @@ pub async fn run_stun_relay_loop(
                 .as_secs();
 
             let target_addr = {
-                let mut map = relay_state.allocations.write().await;
-                let Some(entry) = map.get_mut(&pkt.allocation_id) else {
+                let map = relay_state.allocations.read().await;
+                let Some(entry) = map.get(&pkt.allocation_id) else {
                     continue;
                 };
                 if entry.expires_at_unix < now_unix {
                     continue;
                 }
-                entry.addr = Some(from);
-                let peer_id = entry.peer_allocation_id;
-                map.get(&peer_id).and_then(|peer| peer.addr)
+                if entry.addr == Some(from) {
+                    map.get(&entry.peer_allocation_id).and_then(|peer| peer.addr)
+                } else {
+                    drop(map);
+                    let mut map = relay_state.allocations.write().await;
+                    let Some(entry) = map.get_mut(&pkt.allocation_id) else {
+                        continue;
+                    };
+                    if entry.expires_at_unix < now_unix {
+                        continue;
+                    }
+                    entry.addr = Some(from);
+                    let peer_id = entry.peer_allocation_id;
+                    map.get(&peer_id).and_then(|peer| peer.addr)
+                }
             };
 
             if !pkt.payload.is_empty() {

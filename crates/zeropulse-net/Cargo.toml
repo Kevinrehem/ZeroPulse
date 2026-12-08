@@ -9,6 +9,7 @@ description = "P2P ICE/STUN hole punching, WebSocket signaling client, opaque UD
 [dependencies]
 zeropulse-core.workspace = true
 tokio.workspace = true
+socket2.workspace = true
 tokio-tungstenite.workspace = true
 futures-util.workspace = true
 serde.workspace = true

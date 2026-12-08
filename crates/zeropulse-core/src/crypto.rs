@@ -246,20 +246,29 @@ impl EphemeralHandshake {
 }
 
 /// Authenticated E2EE session cipher with monotonic anti-replay protection.
+const REPLAY_WINDOW_SIZE: u64 = 128;
+
+/// Authenticated session cipher using ChaCha20-Poly1305 with a 128-packet sliding anti-replay window.
 pub struct SessionCipher {
-    send_key: Zeroizing<[u8; 32]>,
-    recv_key: Zeroizing<[u8; 32]>,
+    send_cipher: ChaCha20Poly1305,
+    recv_cipher: ChaCha20Poly1305,
     send_nonce: u64,
     highest_recv_nonce: Option<u64>,
+    replay_bitmap: u128,
 }
 
 impl SessionCipher {
     fn new(send_key: Zeroizing<[u8; 32]>, recv_key: Zeroizing<[u8; 32]>) -> Self {
+        let send_cipher =
+            ChaCha20Poly1305::new_from_slice(send_key.as_ref()).expect("32-byte ChaCha20 key");
+        let recv_cipher =
+            ChaCha20Poly1305::new_from_slice(recv_key.as_ref()).expect("32-byte ChaCha20 key");
         Self {
-            send_key,
-            recv_key,
+            send_cipher,
+            recv_cipher,
             send_nonce: 0,
             highest_recv_nonce: None,
+            replay_bitmap: 0,
         }
     }
 
@@ -272,12 +281,11 @@ impl SessionCipher {
             .checked_add(1)
             .ok_or(CryptoError::NonceExhausted)?;
 
-        let cipher = ChaCha20Poly1305::new_from_slice(self.send_key.as_ref())
-            .map_err(|_| CryptoError::EncryptionFailed)?;
         let nonce_bytes = make_aead_nonce(nonce_val);
         let nonce = Nonce::from_slice(&nonce_bytes);
 
-        let ciphertext = cipher
+        let ciphertext = self
+            .send_cipher
             .encrypt(
                 nonce,
                 Payload {
@@ -293,25 +301,21 @@ impl SessionCipher {
         Ok(out)
     }
 
-    /// Decrypts and authenticates a packet produced by `encrypt`, rejecting replayed nonces.
+    /// Decrypts and authenticates a packet produced by `encrypt`, rejecting replayed or
+    /// too-old nonces using a 128-packet sliding replay window.
     pub fn decrypt(&mut self, aad: &[u8], packet: &[u8]) -> Result<Vec<u8>, CryptoError> {
         if packet.len() < NONCE_PREFIX_LEN + AEAD_TAG_LEN {
             return Err(CryptoError::DecryptionFailed);
         }
 
         let nonce_val = u64::from_be_bytes(packet[0..NONCE_PREFIX_LEN].try_into().unwrap());
-        if let Some(highest) = self.highest_recv_nonce {
-            if nonce_val <= highest {
-                return Err(CryptoError::ReplayDetected(nonce_val));
-            }
-        }
+        self.check_replay(nonce_val)?;
 
-        let cipher = ChaCha20Poly1305::new_from_slice(self.recv_key.as_ref())
-            .map_err(|_| CryptoError::DecryptionFailed)?;
         let nonce_bytes = make_aead_nonce(nonce_val);
         let nonce = Nonce::from_slice(&nonce_bytes);
 
-        let plaintext = cipher
+        let plaintext = self
+            .recv_cipher
             .decrypt(
                 nonce,
                 Payload {
@@ -321,8 +325,44 @@ impl SessionCipher {
             )
             .map_err(|_| CryptoError::DecryptionFailed)?;
 
-        self.highest_recv_nonce = Some(nonce_val);
+        self.record_nonce(nonce_val);
         Ok(plaintext)
+    }
+
+    fn check_replay(&self, nonce_val: u64) -> Result<(), CryptoError> {
+        let Some(highest) = self.highest_recv_nonce else {
+            return Ok(());
+        };
+        if nonce_val > highest {
+            return Ok(());
+        }
+        let diff = highest - nonce_val;
+        if diff >= REPLAY_WINDOW_SIZE || (self.replay_bitmap & (1u128 << diff)) != 0 {
+            return Err(CryptoError::ReplayDetected(nonce_val));
+        }
+        Ok(())
+    }
+
+    fn record_nonce(&mut self, nonce_val: u64) {
+        match self.highest_recv_nonce {
+            None => {
+                self.highest_recv_nonce = Some(nonce_val);
+                self.replay_bitmap = 1;
+            }
+            Some(highest) if nonce_val > highest => {
+                let shift = nonce_val - highest;
+                self.replay_bitmap = if shift >= REPLAY_WINDOW_SIZE {
+                    1
+                } else {
+                    (self.replay_bitmap << shift) | 1
+                };
+                self.highest_recv_nonce = Some(nonce_val);
+            }
+            Some(highest) => {
+                let diff = highest - nonce_val;
+                self.replay_bitmap |= 1u128 << diff;
+            }
+        }
     }
 }
 
@@ -373,13 +413,59 @@ mod tests {
             Err(CryptoError::ReplayDetected(0))
         );
 
-        // Tampering with ciphertext must fail authentication
+        // Tampering with ciphertext must fail authentication and must NOT advance replay window
         let mut tampered = client_cipher.encrypt(aad, b"next-msg").expect("encrypt 2");
+        let valid_msg2 = tampered.clone();
         let last = tampered.len() - 1;
         tampered[last] ^= 0xFF;
         assert_eq!(
             host_cipher.decrypt(aad, &tampered),
             Err(CryptoError::DecryptionFailed)
         );
+        assert_eq!(host_cipher.decrypt(aad, &valid_msg2).unwrap(), b"next-msg");
+    }
+
+    #[test]
+    fn sliding_replay_window_allows_out_of_order_and_rejects_duplicates_or_stale() {
+        let host_id = DeviceIdentity::generate();
+        let client_id = DeviceIdentity::generate();
+
+        let host_hs = EphemeralHandshake::new(&host_id);
+        let client_hs = EphemeralHandshake::new(&client_id);
+
+        let (_, mut host_cipher) = host_hs
+            .finish(client_hs.message(), HandshakeRole::Responder)
+            .expect("host handshake");
+        let (_, mut client_cipher) = client_hs
+            .finish(host_hs.message(), HandshakeRole::Initiator)
+            .expect("client handshake");
+
+        let aad = b"ooo-aad";
+        let pkts: Vec<Vec<u8>> = (0..135)
+            .map(|i| client_cipher.encrypt(aad, format!("p{i}").as_bytes()).unwrap())
+            .collect();
+
+        // Receive 0, then 5, then 2, 4, 1, 3 out-of-order
+        assert_eq!(host_cipher.decrypt(aad, &pkts[0]).unwrap(), b"p0");
+        assert_eq!(host_cipher.decrypt(aad, &pkts[5]).unwrap(), b"p5");
+        assert_eq!(host_cipher.decrypt(aad, &pkts[2]).unwrap(), b"p2");
+        assert_eq!(host_cipher.decrypt(aad, &pkts[4]).unwrap(), b"p4");
+        assert_eq!(host_cipher.decrypt(aad, &pkts[1]).unwrap(), b"p1");
+        assert_eq!(host_cipher.decrypt(aad, &pkts[3]).unwrap(), b"p3");
+
+        // Replaying any already-decrypted packet must fail
+        assert_eq!(
+            host_cipher.decrypt(aad, &pkts[2]),
+            Err(CryptoError::ReplayDetected(2))
+        );
+
+        // Advance highest past window (134 - 6 = 128 -> nonce 6 is now outside 128-packet window)
+        assert_eq!(host_cipher.decrypt(aad, &pkts[134]).unwrap(), b"p134");
+        assert_eq!(
+            host_cipher.decrypt(aad, &pkts[6]),
+            Err(CryptoError::ReplayDetected(6))
+        );
+        // Nonce 7 is still inside the 128-packet window (134 - 7 = 127 < 128)
+        assert_eq!(host_cipher.decrypt(aad, &pkts[7]).unwrap(), b"p7");
     }
 }

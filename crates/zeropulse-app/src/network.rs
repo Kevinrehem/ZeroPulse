@@ -19,14 +19,14 @@ use zeropulse_core::{
     ScreenCapture, SessionCipher, SessionPermissions, Transport, VideoEncoder,
 };
 use zeropulse_net::{
-    discover_reflexive_addr, hex_decode_16, punch_hole, validate_peer_id, ChannelPriority,
-    NetworkTransport, PrioritizedMux, RelayClient, SignalingClient, SignalingMessage,
-    TransportMode,
+    discover_reflexive_addr, hex_decode_16, punch_hole, tune_udp_socket, validate_peer_id,
+    ChannelPriority, NetworkTransport, PrioritizedMux, RelayClient, SignalingClient,
+    SignalingMessage, TransportMode, CLIENT_UDP_SOCKET_BUFFER_BYTES,
 };
 
 use crate::audio::AppAudioController;
 #[cfg(windows)]
-use crate::input::{GatedInputHandler, Win32InputInjector};
+use crate::input::{GatedInputHandler, ScreenBounds, Win32InputInjector};
 use crate::session::AppConfig;
 
 const MAX_UDP_CHUNK_PAYLOAD: usize = 1200;
@@ -211,6 +211,8 @@ async fn run_worker_loop(
 
         let mut pending: Option<PendingSession> = None;
         let mut active_session_tx: Option<Sender<SessionThreadCmd>> = None;
+        let (punch_tx, mut punch_rx) =
+            tokio::sync::mpsc::channel::<(String, Arc<UdpSocket>, SocketAddr)>(4);
         let mut keepalive = tokio::time::interval(Duration::from_secs(20));
         keepalive.tick().await;
 
@@ -330,6 +332,29 @@ async fn run_worker_loop(
                         }
                     }
                 }
+                Some((peer_id, sock, peer_addr)) = punch_rx.recv() => {
+                    if let Some(sess) = pending.as_mut() {
+                        if sess.peer_id == peer_id && !sess.transport_started {
+                            sess.transport_started = true;
+                            let (tx, rx) = mpsc::channel();
+                            active_session_tx = Some(tx);
+                            spawn_active_session_thread(
+                                TransportMode::DirectP2P {
+                                    socket: sock,
+                                    peer_addr,
+                                },
+                                "P2P Direto".to_owned(),
+                                runtime.clone(),
+                                Arc::clone(&identity),
+                                sess.role,
+                                sess.permissions,
+                                sess.peer_id.clone(),
+                                rx,
+                                event_tx.clone(),
+                            );
+                        }
+                    }
+                }
                 incoming = signaling.recv() => {
                     match incoming {
                         Ok(Some(msg)) => {
@@ -342,6 +367,7 @@ async fn run_worker_loop(
                                 &config,
                                 &mut pending,
                                 &mut active_session_tx,
+                                &punch_tx,
                                 &event_tx,
                             )
                             .await;
@@ -371,6 +397,7 @@ async fn handle_signaling_msg(
     config: &AppConfig,
     pending: &mut Option<PendingSession>,
     active_session_tx: &mut Option<Sender<SessionThreadCmd>>,
+    punch_tx: &tokio::sync::mpsc::Sender<(String, Arc<UdpSocket>, SocketAddr)>,
     event_tx: &Sender<NetEvent>,
 ) {
     match msg {
@@ -425,28 +452,16 @@ async fn handle_signaling_msg(
                 if sess.peer_id == from && !sess.transport_started {
                     sess.remote_candidates.push(candidate);
                     if let Some(sock) = sess.socket.clone() {
-                        if let Ok(peer_addr) =
-                            punch_hole(&sock, &sess.remote_candidates, Duration::from_millis(900))
-                                .await
-                        {
-                            sess.transport_started = true;
-                            let (tx, rx) = mpsc::channel();
-                            *active_session_tx = Some(tx);
-                            spawn_active_session_thread(
-                                TransportMode::DirectP2P {
-                                    socket: sock,
-                                    peer_addr,
-                                },
-                                "P2P Direto".to_owned(),
-                                runtime.clone(),
-                                Arc::clone(identity),
-                                sess.role,
-                                sess.permissions,
-                                sess.peer_id.clone(),
-                                rx,
-                                event_tx.clone(),
-                            );
-                        }
+                        let cands = sess.remote_candidates.clone();
+                        let peer_id = from;
+                        let punch_tx = punch_tx.clone();
+                        tokio::spawn(async move {
+                            if let Ok(peer_addr) =
+                                punch_hole(&sock, &cands, Duration::from_millis(900)).await
+                            {
+                                let _ = punch_tx.send((peer_id, sock, peer_addr)).await;
+                            }
+                        });
                     }
                 }
             }
@@ -464,7 +479,14 @@ async fn handle_signaling_msg(
                 let sock = match sess.socket.clone() {
                     Some(s) => s,
                     None => match UdpSocket::bind("0.0.0.0:0").await {
-                        Ok(s) => Arc::new(s),
+                        Ok(s) => {
+                            tune_udp_socket(
+                                &s,
+                                CLIENT_UDP_SOCKET_BUFFER_BYTES,
+                                CLIENT_UDP_SOCKET_BUFFER_BYTES,
+                            );
+                            Arc::new(s)
+                        }
                         Err(e) => {
                             let _ = event_tx.send(NetEvent::Error(format!(
                                 "Falha ao abrir socket UDP: {e}"
@@ -528,6 +550,11 @@ async fn begin_ice_discovery(
     relay_addr_str: &str,
 ) -> std::io::Result<Arc<UdpSocket>> {
     let sock = Arc::new(UdpSocket::bind("0.0.0.0:0").await?);
+    tune_udp_socket(
+        &sock,
+        CLIENT_UDP_SOCKET_BUFFER_BYTES,
+        CLIENT_UDP_SOCKET_BUFFER_BYTES,
+    );
     if let Some(stun_addr) = resolve_relay_addr(relay_addr_str, 3478).await {
         if let Ok(reflexive) =
             discover_reflexive_addr(&sock, stun_addr, Duration::from_secs(2)).await
@@ -666,6 +693,8 @@ fn spawn_active_session_thread(
 enum VideoWorkerCmd {
     SetEnabled(bool),
     SwitchMonitor(usize),
+    ForceKeyframe,
+    SetBitrate(u32),
 }
 
 struct HostVideoWorker {
@@ -712,6 +741,17 @@ impl HostVideoWorker {
                                     let _ = cap.switch_monitor(idx);
                                     enc.force_keyframe();
                                     last_keyframe = Instant::now();
+                                }
+                            }
+                            VideoWorkerCmd::ForceKeyframe => {
+                                if let Some((_, enc)) = capture_pair.as_mut() {
+                                    enc.force_keyframe();
+                                    last_keyframe = Instant::now();
+                                }
+                            }
+                            VideoWorkerCmd::SetBitrate(bps) => {
+                                if let Some((_, enc)) = capture_pair.as_mut() {
+                                    let _ = enc.set_bitrate(bps);
                                 }
                             }
                         }
@@ -827,8 +867,15 @@ fn run_active_session_loop(
     let mut permissions = initial_permissions;
     let mut next_msg_id: u32 = 1;
     let mut reassembler = ChunkReassembler::default();
-    let mut mux = PrioritizedMux::new(2048, Duration::ZERO);
+    let mut sent_cache = SentChunkCache::default();
+    let mut mux = PrioritizedMux::new(2048, Duration::from_micros(150));
     let mut audio_seq: u64 = 0;
+    let mut last_tx_activity = Instant::now();
+    let mut last_nack_check = Instant::now();
+    let mut last_keyframe_req = Instant::now() - Duration::from_secs(1);
+    let mut nacks_received: u64 = 0;
+    let mut bitrate_ctrl = BitrateController::new(1_200_000);
+    const UDP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 
     let host_video = if role == HandshakeRole::Responder {
         let count = enumerate_monitors().map(|m| m.len()).unwrap_or(1).max(1) as u32;
@@ -859,12 +906,11 @@ fn run_active_session_loop(
 
     #[cfg(windows)]
     let mut host_input = if role == HandshakeRole::Responder {
-        let (w, h) = enumerate_monitors()
-            .ok()
-            .and_then(|m| m.into_iter().next())
-            .map(|m| (m.width, m.height))
-            .unwrap_or((1920, 1080));
-        Some(GatedInputHandler::new(Win32InputInjector, true, w, h))
+        Some(GatedInputHandler::with_bounds(
+            Win32InputInjector,
+            true,
+            active_screen_bounds(0),
+        ))
     } else {
         None
     };
@@ -983,13 +1029,10 @@ fn run_active_session_loop(
                                         ));
                                     }
                                     #[cfg(windows)]
-                                    if let Some(m) = enumerate_monitors()
-                                        .ok()
-                                        .and_then(|ms| ms.into_iter().nth(monitor_index as usize))
-                                    {
-                                        if let Some(handler) = &mut host_input {
-                                            handler.set_screen_dimensions(m.width, m.height);
-                                        }
+                                    if let Some(handler) = &mut host_input {
+                                        handler.set_screen_bounds(active_screen_bounds(
+                                            monitor_index as usize,
+                                        ));
                                     }
                                 }
                                 ProtocolMessage::Control(ControlMessage::PermissionUpdate {
@@ -1006,6 +1049,18 @@ fn run_active_session_loop(
                                     #[cfg(windows)]
                                     if permissions.has(Permission::ControlInput) {
                                         let _ = crate::service::trigger_sas();
+                                    }
+                                }
+                                ProtocolMessage::Control(ControlMessage::ChunkNack {
+                                    msg_id,
+                                    missing_indices,
+                                }) => {
+                                    nacks_received += 1;
+                                    sent_cache.retransmit(&mut mux, msg_id, &missing_indices);
+                                }
+                                ProtocolMessage::Control(ControlMessage::KeyframeRequest) => {
+                                    if let Some(worker) = &host_video {
+                                        let _ = worker.cmd_tx.send(VideoWorkerCmd::ForceKeyframe);
                                     }
                                 }
                                 ProtocolMessage::Input(ev) => {
@@ -1052,13 +1107,21 @@ fn run_active_session_loop(
             if let Some(chunk) = latest_chunk {
                 if chunk.keyframe || mux.media_queue_len() <= 48 {
                     did_work = true;
+                    let is_keyframe = chunk.keyframe;
                     let pkt = ProtocolMessage::MediaVideo(MediaPacket {
                         sequence: chunk.sequence,
                         timestamp_us: chunk.timestamp_us,
-                        keyframe: chunk.keyframe,
+                        keyframe: is_keyframe,
                         data: chunk.data,
                     });
-                    enqueue_e2ee_protocol(&mut mux, cipher, &mut next_msg_id, &pkt);
+                    enqueue_e2ee_protocol_cached(
+                        &mut mux,
+                        Some(&mut sent_cache),
+                        cipher,
+                        &mut next_msg_id,
+                        &pkt,
+                        is_keyframe,
+                    );
                 }
             }
         }
@@ -1098,12 +1161,63 @@ fn run_active_session_loop(
             }
         }
 
+        if last_nack_check.elapsed() >= Duration::from_millis(40) {
+            let now = Instant::now();
+            last_nack_check = now;
+            let (nacks, evicted_any) = reassembler.collect_nacks(now);
+            for (msg_id, missing_indices) in nacks {
+                enqueue_e2ee_protocol(
+                    &mut mux,
+                    cipher,
+                    &mut next_msg_id,
+                    &ProtocolMessage::Control(ControlMessage::ChunkNack {
+                        msg_id,
+                        missing_indices,
+                    }),
+                );
+            }
+            if evicted_any
+                && role == HandshakeRole::Initiator
+                && last_keyframe_req.elapsed() >= Duration::from_millis(500)
+            {
+                last_keyframe_req = now;
+                enqueue_e2ee_protocol(
+                    &mut mux,
+                    cipher,
+                    &mut next_msg_id,
+                    &ProtocolMessage::Control(ControlMessage::KeyframeRequest),
+                );
+            }
+            if let Some(new_bps) = bitrate_ctrl.maybe_update(
+                now,
+                mux.dropped_media_frames(),
+                nacks_received,
+                mux.media_queue_len(),
+            ) {
+                if let Some(worker) = &host_video {
+                    let _ = worker.cmd_tx.send(VideoWorkerCmd::SetBitrate(new_bps));
+                }
+            }
+        }
+
+        if last_tx_activity.elapsed() >= UDP_KEEPALIVE_INTERVAL {
+            enqueue_e2ee_protocol(
+                &mut mux,
+                cipher,
+                &mut next_msg_id,
+                &ProtocolMessage::KeepAlive,
+            );
+            last_tx_activity = Instant::now();
+        }
+
         // Send all high-priority Control/Input chunks immediately, and burst up to 8 media
         // chunks per tick so large keyframes never starve incoming input or recv_bytes.
         let mut media_sent = 0usize;
         while let Some((prio, pkt)) = mux.poll_next(Instant::now()) {
             did_work = true;
-            let _ = transport.send_bytes(&pkt);
+            if transport.send_bytes(&pkt).is_ok() {
+                last_tx_activity = Instant::now();
+            }
             if prio == ChannelPriority::RealtimeMedia {
                 media_sent += 1;
                 if media_sent >= 8 {
@@ -1116,6 +1230,70 @@ fn run_active_session_loop(
         if !did_work {
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+}
+
+#[cfg(windows)]
+fn active_screen_bounds(monitor_index: usize) -> ScreenBounds {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+        SM_YVIRTUALSCREEN,
+    };
+
+    let monitors = enumerate_monitors().unwrap_or_default();
+    let active = monitors
+        .get(monitor_index)
+        .or_else(|| monitors.first());
+
+    let (monitor_left, monitor_top, monitor_width, monitor_height) = match active {
+        Some(m) => (m.left, m.top, m.width, m.height),
+        None => (0, 0, 1920, 1080),
+    };
+
+    // SAFETY: GetSystemMetrics with virtual screen constants reads OS display metrics without pointers.
+    let (v_left, v_top, v_w, v_h) = unsafe {
+        (
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        )
+    };
+
+    let (virtual_left, virtual_top, virtual_width, virtual_height) = if v_w > 0 && v_h > 0 {
+        (v_left, v_top, v_w as u32, v_h as u32)
+    } else if !monitors.is_empty() {
+        let min_x = monitors.iter().map(|m| m.left).min().unwrap_or(0);
+        let min_y = monitors.iter().map(|m| m.top).min().unwrap_or(0);
+        let max_x = monitors
+            .iter()
+            .map(|m| m.left + m.width as i32)
+            .max()
+            .unwrap_or(1920);
+        let max_y = monitors
+            .iter()
+            .map(|m| m.top + m.height as i32)
+            .max()
+            .unwrap_or(1080);
+        (
+            min_x,
+            min_y,
+            (max_x - min_x).max(1) as u32,
+            (max_y - min_y).max(1) as u32,
+        )
+    } else {
+        (monitor_left, monitor_top, monitor_width, monitor_height)
+    };
+
+    ScreenBounds {
+        monitor_left,
+        monitor_top,
+        monitor_width,
+        monitor_height,
+        virtual_left,
+        virtual_top,
+        virtual_width,
+        virtual_height,
     }
 }
 
@@ -1151,6 +1329,17 @@ fn enqueue_e2ee_protocol(
     next_msg_id: &mut u32,
     msg: &ProtocolMessage,
 ) {
+    enqueue_e2ee_protocol_cached(mux, None, cipher, next_msg_id, msg, false);
+}
+
+fn enqueue_e2ee_protocol_cached(
+    mux: &mut PrioritizedMux,
+    cache: Option<&mut SentChunkCache>,
+    cipher: &mut SessionCipher,
+    next_msg_id: &mut u32,
+    msg: &ProtocolMessage,
+    is_keyframe: bool,
+) {
     let Ok(encoded_frame) = msg.to_frame().and_then(|f| f.encode()) else {
         return;
     };
@@ -1164,13 +1353,28 @@ fn enqueue_e2ee_protocol(
 
     let chunks: Vec<&[u8]> = encrypted.chunks(MAX_UDP_CHUNK_PAYLOAD).collect();
     let total = chunks.len().max(1) as u16;
+    let should_cache =
+        cache.is_some() && (prio == ChannelPriority::Reliable || is_keyframe) && total > 1;
+    let mut cached_packets = if should_cache {
+        Vec::with_capacity(total as usize)
+    } else {
+        Vec::new()
+    };
+
     for (idx, chunk) in chunks.into_iter().enumerate() {
         let mut packet = Vec::with_capacity(CHUNK_HEADER_LEN + chunk.len());
         packet.extend_from_slice(&msg_id.to_be_bytes());
         packet.extend_from_slice(&(idx as u16).to_be_bytes());
         packet.extend_from_slice(&total.to_be_bytes());
         packet.extend_from_slice(chunk);
+        if should_cache {
+            cached_packets.push(packet.clone());
+        }
         mux.enqueue(prio, packet);
+    }
+
+    if let (true, Some(cache)) = (should_cache, cache) {
+        cache.insert(msg_id, prio, cached_packets, Instant::now());
     }
 }
 
@@ -1180,9 +1384,111 @@ fn decrypt_e2ee_protocol(cipher: &mut SessionCipher, encrypted: &[u8]) -> Option
     ProtocolMessage::from_frame(&frame).ok()
 }
 
+struct CachedMsg {
+    created_at: Instant,
+    priority: ChannelPriority,
+    chunks: Vec<Vec<u8>>,
+}
+
+#[derive(Default)]
+struct SentChunkCache {
+    entries: HashMap<u32, CachedMsg>,
+}
+
+impl SentChunkCache {
+    fn insert(
+        &mut self,
+        msg_id: u32,
+        priority: ChannelPriority,
+        chunks: Vec<Vec<u8>>,
+        now: Instant,
+    ) {
+        if self.entries.len() >= 64 {
+            self.entries
+                .retain(|_, v| now.duration_since(v.created_at) < Duration::from_secs(2));
+        }
+        self.entries.insert(
+            msg_id,
+            CachedMsg {
+                created_at: now,
+                priority,
+                chunks,
+            },
+        );
+    }
+
+    fn retransmit(&self, mux: &mut PrioritizedMux, msg_id: u32, missing_indices: &[u16]) {
+        let Some(entry) = self.entries.get(&msg_id) else {
+            return;
+        };
+        for &idx in missing_indices.iter().take(64) {
+            if let Some(pkt) = entry.chunks.get(idx as usize) {
+                mux.enqueue(entry.priority, pkt.clone());
+            }
+        }
+    }
+}
+
+struct BitrateController {
+    current_bps: u32,
+    last_eval: Instant,
+    last_clean_increase: Instant,
+    last_drops: u64,
+    last_nacks: u64,
+}
+
+impl BitrateController {
+    const MIN_BPS: u32 = 400_000;
+    const MAX_BPS: u32 = 4_000_000;
+
+    fn new(initial_bps: u32) -> Self {
+        let now = Instant::now();
+        Self {
+            current_bps: initial_bps.clamp(Self::MIN_BPS, Self::MAX_BPS),
+            last_eval: now,
+            last_clean_increase: now,
+            last_drops: 0,
+            last_nacks: 0,
+        }
+    }
+
+    fn maybe_update(
+        &mut self,
+        now: Instant,
+        total_drops: u64,
+        total_nacks: u64,
+        media_queue_len: usize,
+    ) -> Option<u32> {
+        if now.duration_since(self.last_eval) < Duration::from_millis(500) {
+            return None;
+        }
+        self.last_eval = now;
+
+        let new_drops = total_drops.saturating_sub(self.last_drops);
+        let new_nacks = total_nacks.saturating_sub(self.last_nacks);
+        self.last_drops = total_drops;
+        self.last_nacks = total_nacks;
+
+        let prev = self.current_bps;
+        if new_drops > 0 || new_nacks > 0 || media_queue_len > 24 {
+            self.current_bps = (self.current_bps * 4 / 5).max(Self::MIN_BPS);
+            self.last_clean_increase = now;
+        } else if media_queue_len <= 4
+            && now.duration_since(self.last_clean_increase) >= Duration::from_secs(2)
+        {
+            self.current_bps = (self.current_bps + 150_000).min(Self::MAX_BPS);
+            self.last_clean_increase = now;
+        }
+
+        (self.current_bps != prev).then_some(self.current_bps)
+    }
+}
+
 struct InflightChunks {
     total: u16,
     created_at: Instant,
+    last_nack_at: Option<Instant>,
+    nack_count: u8,
     parts: Vec<Option<Vec<u8>>>,
 }
 
@@ -1216,6 +1522,8 @@ impl ChunkReassembler {
         let entry = self.inflight.entry(msg_id).or_insert_with(|| InflightChunks {
             total,
             created_at: now,
+            last_nack_at: None,
+            nack_count: 0,
             parts: vec![None; total as usize],
         });
         if entry.total != total || entry.parts.len() != total as usize {
@@ -1231,5 +1539,103 @@ impl ChunkReassembler {
             return Some(full);
         }
         None
+    }
+
+    /// Collects `(msg_id, missing_indices)` for incomplete multi-chunk messages older than 40ms
+    /// and evicts stale messages older than 300ms (returning `true` if any were evicted).
+    fn collect_nacks(&mut self, now: Instant) -> (Vec<(u32, Vec<u16>)>, bool) {
+        let mut nacks = Vec::new();
+        let before = self.inflight.len();
+        self.inflight
+            .retain(|_, v| now.duration_since(v.created_at) < Duration::from_millis(300));
+        let evicted = self.inflight.len() < before;
+
+        for (&msg_id, entry) in &mut self.inflight {
+            if now.duration_since(entry.created_at) < Duration::from_millis(40)
+                || entry.nack_count >= 3
+            {
+                continue;
+            }
+            if let Some(last) = entry.last_nack_at {
+                if now.duration_since(last) < Duration::from_millis(40) {
+                    continue;
+                }
+            }
+            let missing: Vec<u16> = entry
+                .parts
+                .iter()
+                .enumerate()
+                .filter_map(|(i, p)| p.is_none().then_some(i as u16))
+                .take(64)
+                .collect();
+            if !missing.is_empty() {
+                entry.last_nack_at = Some(now);
+                entry.nack_count += 1;
+                nacks.push((msg_id, missing));
+            }
+        }
+        (nacks, evicted)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selective_nack_recovers_dropped_chunk_and_reassembles() {
+        let t0 = Instant::now();
+        let mut cache = SentChunkCache::default();
+        let mut mux = PrioritizedMux::new(64, Duration::ZERO);
+
+        // Build a 3-chunk message (msg_id = 42)
+        let mut chunks = Vec::new();
+        for idx in 0u16..3 {
+            let mut pkt = Vec::new();
+            pkt.extend_from_slice(&42u32.to_be_bytes());
+            pkt.extend_from_slice(&idx.to_be_bytes());
+            pkt.extend_from_slice(&3u16.to_be_bytes());
+            pkt.extend_from_slice(&[idx as u8 + 10; 10]);
+            chunks.push(pkt);
+        }
+        cache.insert(42, ChannelPriority::Reliable, chunks.clone(), t0);
+
+        // Simulate packet loss of chunk 1: receiver only gets chunks 0 and 2
+        let mut reassembler = ChunkReassembler::default();
+        assert!(reassembler.push(&chunks[0]).is_none());
+        assert!(reassembler.push(&chunks[2]).is_none());
+
+        // After 45ms, collect_nacks must request missing index [1]
+        let (nacks, evicted) = reassembler.collect_nacks(t0 + Duration::from_millis(45));
+        assert!(!evicted);
+        assert_eq!(nacks, vec![(42, vec![1])]);
+
+        // Sender retransmits only chunk 1
+        cache.retransmit(&mut mux, 42, &nacks[0].1);
+        let (prio, retx_pkt) = mux.poll_next(t0 + Duration::from_millis(50)).unwrap();
+        assert_eq!(prio, ChannelPriority::Reliable);
+        assert_eq!(retx_pkt, chunks[1]);
+
+        // Receiver reassembles full payload
+        let full = reassembler.push(&retx_pkt).expect("reassembled");
+        assert_eq!(full.len(), 30);
+    }
+
+    #[test]
+    fn bitrate_controller_aimd_adapts_on_congestion_and_recovery() {
+        let mut ctrl = BitrateController::new(1_200_000);
+        let t0 = ctrl.last_eval;
+
+        // Congestion (drops > 0) reduces bitrate by 20%
+        let reduced = ctrl
+            .maybe_update(t0 + Duration::from_millis(550), 2, 0, 5)
+            .expect("reduced");
+        assert_eq!(reduced, 960_000);
+
+        // Clean path for > 2s increases bitrate by +150_000
+        let increased = ctrl
+            .maybe_update(t0 + Duration::from_millis(2_600), 2, 0, 0)
+            .expect("increased");
+        assert_eq!(increased, 1_110_000);
     }
 }

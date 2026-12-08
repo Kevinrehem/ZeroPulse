@@ -171,6 +171,8 @@ pub enum ControlMessage {
     MonitorSwitch { monitor_index: u32 },
     MonitorCount { count: u32 },
     SendSas,
+    ChunkNack { msg_id: u32, missing_indices: Vec<u16> },
+    KeyframeRequest,
 }
 
 /// Remote input events (mouse and keyboard).
@@ -320,6 +322,21 @@ fn encode_control(msg: &ControlMessage) -> Vec<u8> {
         ControlMessage::SendSas => {
             buf.push(0x07);
         }
+        ControlMessage::ChunkNack {
+            msg_id,
+            missing_indices,
+        } => {
+            buf.push(0x08);
+            buf.extend_from_slice(&msg_id.to_be_bytes());
+            let count = missing_indices.len().min(64) as u8;
+            buf.push(count);
+            for &idx in missing_indices.iter().take(64) {
+                buf.extend_from_slice(&idx.to_be_bytes());
+            }
+        }
+        ControlMessage::KeyframeRequest => {
+            buf.push(0x09);
+        }
     }
     buf
 }
@@ -348,6 +365,23 @@ fn decode_control(bytes: &[u8]) -> Result<ControlMessage, ProtocolError> {
             count: u32::from_be_bytes(rest.try_into().unwrap()),
         }),
         0x07 if rest.is_empty() => Ok(ControlMessage::SendSas),
+        0x08 if rest.len() >= 5 => {
+            let msg_id = u32::from_be_bytes(rest[0..4].try_into().unwrap());
+            let count = rest[4] as usize;
+            if count > 64 || rest.len() != 5 + count * 2 {
+                return Err(ProtocolError::InvalidPayload("invalid chunk nack length"));
+            }
+            let mut missing_indices = Vec::with_capacity(count);
+            for i in 0..count {
+                let off = 5 + i * 2;
+                missing_indices.push(u16::from_be_bytes([rest[off], rest[off + 1]]));
+            }
+            Ok(ControlMessage::ChunkNack {
+                msg_id,
+                missing_indices,
+            })
+        }
+        0x09 if rest.is_empty() => Ok(ControlMessage::KeyframeRequest),
         _ => Err(ProtocolError::InvalidPayload("invalid control message tag or length")),
     }
 }
@@ -523,6 +557,11 @@ mod tests {
         let messages = vec![
             ProtocolMessage::Control(ControlMessage::Ping { timestamp_ms: 42_000 }),
             ProtocolMessage::Control(ControlMessage::PermissionUpdate { bitmask: 0b10101 }),
+            ProtocolMessage::Control(ControlMessage::ChunkNack {
+                msg_id: 123,
+                missing_indices: vec![1, 4, 7],
+            }),
+            ProtocolMessage::Control(ControlMessage::KeyframeRequest),
             ProtocolMessage::Input(InputEvent::MouseMove { x: 1920, y: 1080 }),
             ProtocolMessage::Input(InputEvent::Key {
                 scan_code: 0x1E,

@@ -11,6 +11,7 @@ use crate::validation::{
 /// Statically linked CPU H.264 encoder backed by `openh264`.
 pub struct OpenH264Encoder {
     encoder: Encoder,
+    bitrate_bps: u32,
     sequence: u64,
     force_next_keyframe: bool,
 }
@@ -24,9 +25,26 @@ impl OpenH264Encoder {
             .map_err(|e| CodecError::EncoderInit(format!("OpenH264 init failed: {e}")))?;
         Ok(Self {
             encoder,
+            bitrate_bps,
             sequence: 0,
             force_next_keyframe: false,
         })
+    }
+
+    /// Updates target bitrate when it changes by >= 15%, reconfiguring the encoder and
+    /// requesting an intra-frame so the decoder adapts cleanly.
+    pub fn set_bitrate(&mut self, new_bitrate_bps: u32) -> Result<(), CodecError> {
+        validate_bitrate(new_bitrate_bps)?;
+        let diff = self.bitrate_bps.abs_diff(new_bitrate_bps);
+        if diff * 100 < self.bitrate_bps * 15 {
+            return Ok(());
+        }
+        let config = EncoderConfig::new().set_bitrate_bps(new_bitrate_bps);
+        self.encoder = Encoder::with_api_config(openh264::OpenH264API::from_source(), config)
+            .map_err(|e| CodecError::EncoderInit(format!("OpenH264 reinit failed: {e}")))?;
+        self.bitrate_bps = new_bitrate_bps;
+        self.force_next_keyframe = true;
+        Ok(())
     }
 }
 

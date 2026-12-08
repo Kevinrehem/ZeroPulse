@@ -145,6 +145,11 @@ pub async fn start_server(config: ServerConfig) -> Result<ServerHandle, std::io:
     let signaling_addr = tcp_listener.local_addr()?;
 
     let udp_socket = Arc::new(UdpSocket::bind(config.relay_bind).await?);
+    zeropulse_net::tune_udp_socket(
+        &udp_socket,
+        zeropulse_net::DEFAULT_UDP_SOCKET_BUFFER_BYTES,
+        zeropulse_net::DEFAULT_UDP_SOCKET_BUFFER_BYTES,
+    );
     let relay_addr = udp_socket.local_addr()?;
 
     let mut config = config;

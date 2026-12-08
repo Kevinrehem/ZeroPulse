@@ -67,23 +67,26 @@ impl PrioritizedMux {
         }
     }
 
-    /// Dequeues the highest-priority payload if pacing allows at `now`.
+    /// Dequeues the highest-priority payload. `Control` and `Reliable` bypass media pacing;
+    /// `RealtimeMedia` respects `min_pacing_interval` at `now`.
     pub fn poll_next(&mut self, now: Instant) -> Option<(ChannelPriority, Vec<u8>)> {
+        if let Some(pkt) = self.control_queue.pop_front() {
+            return Some((ChannelPriority::Control, pkt));
+        }
+        if let Some(pkt) = self.reliable_queue.pop_front() {
+            return Some((ChannelPriority::Reliable, pkt));
+        }
+
         if let Some(last) = self.last_send {
             if now.duration_since(last) < self.min_pacing_interval {
                 return None;
             }
         }
 
-        let next = if let Some(pkt) = self.control_queue.pop_front() {
-            Some((ChannelPriority::Control, pkt))
-        } else if let Some(pkt) = self.reliable_queue.pop_front() {
-            Some((ChannelPriority::Reliable, pkt))
-        } else {
-            self.media_queue
-                .pop_front()
-                .map(|pkt| (ChannelPriority::RealtimeMedia, pkt))
-        };
+        let next = self
+            .media_queue
+            .pop_front()
+            .map(|pkt| (ChannelPriority::RealtimeMedia, pkt));
 
         if next.is_some() {
             self.last_send = Some(now);
@@ -115,12 +118,17 @@ pub enum TransportMode {
 pub struct NetworkTransport {
     mode: TransportMode,
     runtime: tokio::runtime::Handle,
+    recv_buf: Vec<u8>,
 }
 
 impl NetworkTransport {
     /// Creates a new `NetworkTransport` using the current `tokio` runtime handle.
     pub fn new(mode: TransportMode, runtime: tokio::runtime::Handle) -> Self {
-        Self { mode, runtime }
+        Self {
+            mode,
+            runtime,
+            recv_buf: vec![0u8; DEFAULT_MAX_UDP_BYTES + 64],
+        }
     }
 }
 
@@ -138,33 +146,35 @@ impl Transport for NetworkTransport {
                     Err(e) => Err(PlatformError::TransportFailure(e.to_string())),
                 }
             }
-            TransportMode::Relay(client) => self
-                .runtime
-                .block_on(client.send_opaque(data))
-                .map_err(|e| PlatformError::TransportFailure(e.to_string())),
+            TransportMode::Relay(client) => match client.try_send_opaque(data) {
+                Ok(true) => Ok(()),
+                Ok(false) => self
+                    .runtime
+                    .block_on(client.send_opaque(data))
+                    .map_err(|e| PlatformError::TransportFailure(e.to_string())),
+                Err(e) => Err(PlatformError::TransportFailure(e.to_string())),
+            },
         }
     }
 
     fn recv_bytes(&mut self) -> Result<Option<Vec<u8>>, PlatformError> {
-        let mut buf = vec![0u8; DEFAULT_MAX_UDP_BYTES + 64];
         match &self.mode {
-            TransportMode::DirectP2P { socket, peer_addr } => match socket.try_recv_from(&mut buf) {
-                Ok((len, from)) if from == *peer_addr => Ok(Some(buf[..len].to_vec())),
-                Ok(_) => Ok(None),
-                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
-                Err(e) => Err(PlatformError::TransportFailure(e.to_string())),
-            },
-            TransportMode::Relay(client) => {
-                let res = self.runtime.block_on(tokio::time::timeout(
-                    Duration::from_millis(1),
-                    client.recv_opaque(),
-                ));
-                match res {
-                    Ok(Ok(pkt)) => Ok(Some(pkt)),
-                    Ok(Err(e)) => Err(PlatformError::TransportFailure(e.to_string())),
-                    Err(_) => Ok(None),
+            TransportMode::DirectP2P { socket, peer_addr } => {
+                match socket.try_recv_from(&mut self.recv_buf) {
+                    Ok((len, from)) if from == *peer_addr => Ok(Some(self.recv_buf[..len].to_vec())),
+                    Ok(_) => Ok(None),
+                    Err(ref e)
+                        if e.kind() == std::io::ErrorKind::WouldBlock
+                            || e.kind() == std::io::ErrorKind::ConnectionReset =>
+                    {
+                        Ok(None)
+                    }
+                    Err(e) => Err(PlatformError::TransportFailure(e.to_string())),
                 }
             }
+            TransportMode::Relay(client) => client
+                .try_recv_opaque(&mut self.recv_buf)
+                .map_err(|e| PlatformError::TransportFailure(e.to_string())),
         }
     }
 }
@@ -189,30 +199,59 @@ mod tests {
         mux.enqueue(ChannelPriority::Reliable, b"file-chunk-1".to_vec());
         mux.enqueue(ChannelPriority::Control, b"input-key".to_vec());
 
-        // Control must dequeue first
+        // Control & Reliable must dequeue immediately without being blocked by media pacing
         assert_eq!(
             mux.poll_next(t0),
             Some((ChannelPriority::Control, b"input-key".to_vec()))
         );
-
-        // Pacing blocks immediate send before 10ms elapses
-        assert_eq!(mux.poll_next(t0 + Duration::from_millis(5)), None);
-
-        // Reliable must dequeue before RealtimeMedia
         assert_eq!(
-            mux.poll_next(t0 + Duration::from_millis(10)),
+            mux.poll_next(t0),
             Some((ChannelPriority::Reliable, b"file-chunk-1".to_vec()))
         );
 
-        // Remaining media frames are frame-2 and frame-3 (frame-1 was dropped)
+        // First RealtimeMedia frame dequeues at t0; next is paced by 10ms
         assert_eq!(
-            mux.poll_next(t0 + Duration::from_millis(20)),
+            mux.poll_next(t0),
             Some((ChannelPriority::RealtimeMedia, b"frame-2".to_vec()))
         );
+        assert_eq!(mux.poll_next(t0 + Duration::from_millis(5)), None);
         assert_eq!(
-            mux.poll_next(t0 + Duration::from_millis(30)),
+            mux.poll_next(t0 + Duration::from_millis(10)),
             Some((ChannelPriority::RealtimeMedia, b"frame-3".to_vec()))
         );
-        assert_eq!(mux.poll_next(t0 + Duration::from_millis(40)), None);
+        assert_eq!(mux.poll_next(t0 + Duration::from_millis(20)), None);
+    }
+
+    #[test]
+    fn relay_and_p2p_recv_bytes_are_non_blocking_when_empty() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let sock = rt.block_on(async { Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap()) });
+        let addr = sock.local_addr().unwrap();
+
+        let relay = RelayClient::new(Arc::clone(&sock), addr, [1u8; 16], [2u8; 16]);
+        let mut relay_transport = NetworkTransport::new(TransportMode::Relay(relay), rt.handle().clone());
+
+        let start = Instant::now();
+        for _ in 0..100 {
+            assert_eq!(relay_transport.recv_bytes().unwrap(), None);
+        }
+        // Previously 100 empty polls blocked >=100ms due to 1ms timeout; non-blocking must finish in <20ms.
+        assert!(
+            start.elapsed() < Duration::from_millis(20),
+            "Relay recv_bytes blocked for {:?}",
+            start.elapsed()
+        );
+
+        let mut p2p_transport = NetworkTransport::new(
+            TransportMode::DirectP2P {
+                socket: sock,
+                peer_addr: addr,
+            },
+            rt.handle().clone(),
+        );
+        assert_eq!(p2p_transport.recv_bytes().unwrap(), None);
     }
 }

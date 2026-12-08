@@ -48,6 +48,47 @@ pub fn to_win32_absolute_coords(x: i32, y: i32, sw: u32, sh: u32) -> (i32, i32) 
     (abs_x, abs_y)
 }
 
+/// Active monitor rectangle and full virtual desktop bounds in desktop pixel coordinates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScreenBounds {
+    pub monitor_left: i32,
+    pub monitor_top: i32,
+    pub monitor_width: u32,
+    pub monitor_height: u32,
+    pub virtual_left: i32,
+    pub virtual_top: i32,
+    pub virtual_width: u32,
+    pub virtual_height: u32,
+}
+
+impl ScreenBounds {
+    /// Creates bounds for a single primary monitor at `(0, 0)`.
+    pub fn single(width: u32, height: u32) -> Self {
+        Self {
+            monitor_left: 0,
+            monitor_top: 0,
+            monitor_width: width,
+            monitor_height: height,
+            virtual_left: 0,
+            virtual_top: 0,
+            virtual_width: width,
+            virtual_height: height,
+        }
+    }
+}
+
+/// Converts monitor-local pixel coordinates `(x, y)` into Win32
+/// `MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK` normalized coordinates `[0..=65535]`.
+pub fn to_win32_virtual_desktop_coords(x: i32, y: i32, bounds: ScreenBounds) -> (i32, i32) {
+    let max_mx = bounds.monitor_width.saturating_sub(1) as i32;
+    let max_my = bounds.monitor_height.saturating_sub(1) as i32;
+    let desktop_x = bounds.monitor_left + x.clamp(0, max_mx);
+    let desktop_y = bounds.monitor_top + y.clamp(0, max_my);
+    let rel_x = desktop_x - bounds.virtual_left;
+    let rel_y = desktop_y - bounds.virtual_top;
+    to_win32_absolute_coords(rel_x, rel_y, bounds.virtual_width, bounds.virtual_height)
+}
+
 /// Maps common Windows Virtual-Key codes (including `Alt`, `Tab`, `Win`) to hardware scan codes.
 pub fn vk_to_scancode(vk: u16) -> Option<u32> {
     match vk {
@@ -262,14 +303,22 @@ pub fn capture_viewport_input_events(
 /// Abstraction over OS input injection for unit/integration testing.
 pub trait InputInjector: Send {
     fn inject(&mut self, event: &InputEvent, screen_w: u32, screen_h: u32) -> Result<(), InputError>;
+
+    /// Injects an `InputEvent` using full monitor and virtual desktop bounds.
+    fn inject_with_bounds(
+        &mut self,
+        event: &InputEvent,
+        bounds: ScreenBounds,
+    ) -> Result<(), InputError> {
+        self.inject(event, bounds.monitor_width, bounds.monitor_height)
+    }
 }
 
 /// Security-gated input handler that enforces E2EE authentication and `Permission::ControlInput`.
 pub struct GatedInputHandler<I: InputInjector> {
     injector: I,
     e2ee_authenticated: bool,
-    screen_w: u32,
-    screen_h: u32,
+    bounds: ScreenBounds,
 }
 
 impl<I: InputInjector> GatedInputHandler<I> {
@@ -277,14 +326,24 @@ impl<I: InputInjector> GatedInputHandler<I> {
         Self {
             injector,
             e2ee_authenticated,
-            screen_w,
-            screen_h,
+            bounds: ScreenBounds::single(screen_w, screen_h),
+        }
+    }
+
+    pub fn with_bounds(injector: I, e2ee_authenticated: bool, bounds: ScreenBounds) -> Self {
+        Self {
+            injector,
+            e2ee_authenticated,
+            bounds,
         }
     }
 
     pub fn set_screen_dimensions(&mut self, width: u32, height: u32) {
-        self.screen_w = width;
-        self.screen_h = height;
+        self.bounds = ScreenBounds::single(width, height);
+    }
+
+    pub fn set_screen_bounds(&mut self, bounds: ScreenBounds) {
+        self.bounds = bounds;
     }
 
     /// Injects an `InputEvent` only if the session is E2EE authenticated and `ControlInput` is granted.
@@ -297,7 +356,7 @@ impl<I: InputInjector> GatedInputHandler<I> {
             return Err(InputError::UnauthenticatedSession);
         }
         permissions.require(Permission::ControlInput)?;
-        self.injector.inject(event, self.screen_w, self.screen_h)
+        self.injector.inject_with_bounds(event, self.bounds)
     }
 }
 
@@ -322,25 +381,33 @@ pub struct Win32InputInjector;
 #[cfg(windows)]
 impl InputInjector for Win32InputInjector {
     fn inject(&mut self, event: &InputEvent, screen_w: u32, screen_h: u32) -> Result<(), InputError> {
+        self.inject_with_bounds(event, ScreenBounds::single(screen_w, screen_h))
+    }
+
+    fn inject_with_bounds(
+        &mut self,
+        event: &InputEvent,
+        bounds: ScreenBounds,
+    ) -> Result<(), InputError> {
         use windows::Win32::UI::Input::KeyboardAndMouse::{
             SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
             KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
             MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
-            MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL,
-            MOUSEINPUT,
+            MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
+            MOUSEEVENTF_WHEEL, MOUSEINPUT,
         };
 
         let mut input = INPUT::default();
         match *event {
             InputEvent::MouseMove { x, y } => {
-                let (dx, dy) = to_win32_absolute_coords(x, y, screen_w, screen_h);
+                let (dx, dy) = to_win32_virtual_desktop_coords(x, y, bounds);
                 input.r#type = INPUT_MOUSE;
                 input.Anonymous = INPUT_0 {
                     mi: MOUSEINPUT {
                         dx,
                         dy,
                         mouseData: 0,
-                        dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE,
+                        dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
                         time: 0,
                         dwExtraInfo: 0,
                     },
@@ -461,6 +528,78 @@ mod tests {
                 },
                 InputEvent::MouseMove { x: 50, y: 50 },
             ]
+        );
+    }
+
+    #[test]
+    fn virtual_desktop_coords_primary_only_matches_absolute() {
+        let bounds = ScreenBounds::single(1920, 1080);
+        assert_eq!(to_win32_virtual_desktop_coords(0, 0, bounds), (0, 0));
+        assert_eq!(
+            to_win32_virtual_desktop_coords(1919, 1079, bounds),
+            (65535, 65535)
+        );
+    }
+
+    #[test]
+    fn virtual_desktop_coords_second_monitor_right_of_primary() {
+        let bounds = ScreenBounds {
+            monitor_left: 1920,
+            monitor_top: 0,
+            monitor_width: 1920,
+            monitor_height: 1080,
+            virtual_left: 0,
+            virtual_top: 0,
+            virtual_width: 3840,
+            virtual_height: 1080,
+        };
+        let (dx_min, dy_min) = to_win32_virtual_desktop_coords(0, 0, bounds);
+        assert!(dx_min > 32767, "expected x in right half of virtual desktop, got {dx_min}");
+        assert_eq!(dy_min, 0);
+        assert_eq!(
+            to_win32_virtual_desktop_coords(1919, 1079, bounds),
+            (65535, 65535)
+        );
+    }
+
+    #[test]
+    fn virtual_desktop_coords_second_monitor_left_of_primary_negative_origin() {
+        // Second monitor (1280x720) placed to the left of primary (1920x1080)
+        let bounds = ScreenBounds {
+            monitor_left: -1280,
+            monitor_top: 0,
+            monitor_width: 1280,
+            monitor_height: 720,
+            virtual_left: -1280,
+            virtual_top: 0,
+            virtual_width: 3200,
+            virtual_height: 1080,
+        };
+        assert_eq!(to_win32_virtual_desktop_coords(0, 0, bounds), (0, 0));
+        let (dx_max, dy_max) = to_win32_virtual_desktop_coords(1279, 719, bounds);
+        // 1279 / 3199 * 65535 = 26201, 719 / 1079 * 65535 = 43669
+        assert_eq!((dx_max, dy_max), (26201, 43669));
+    }
+
+    #[test]
+    fn virtual_desktop_coords_clamps_out_of_range_local_pointer() {
+        let bounds = ScreenBounds {
+            monitor_left: 1920,
+            monitor_top: 0,
+            monitor_width: 1920,
+            monitor_height: 1080,
+            virtual_left: 0,
+            virtual_top: 0,
+            virtual_width: 3840,
+            virtual_height: 1080,
+        };
+        assert_eq!(
+            to_win32_virtual_desktop_coords(-50, -20, bounds),
+            to_win32_virtual_desktop_coords(0, 0, bounds)
+        );
+        assert_eq!(
+            to_win32_virtual_desktop_coords(5000, 3000, bounds),
+            (65535, 65535)
         );
     }
 }

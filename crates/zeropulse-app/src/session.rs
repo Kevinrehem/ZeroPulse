@@ -275,7 +275,10 @@ impl SessionController {
                 self.state_machine.close(reason_code);
                 Ok(())
             }
-            ControlMessage::Ping { .. } | ControlMessage::Pong { .. } => Ok(()),
+            ControlMessage::Ping { .. }
+            | ControlMessage::Pong { .. }
+            | ControlMessage::ChunkNack { .. }
+            | ControlMessage::KeyframeRequest => Ok(()),
             ControlMessage::SendSas => self
                 .state_machine
                 .authorize_message(&ProtocolMessage::Control(ControlMessage::SendSas)),

@@ -35,6 +35,20 @@ pub const RELAY_HEADER_SIZE: usize = 36;
 /// Default maximum UDP datagram size.
 pub const DEFAULT_MAX_UDP_BYTES: usize = 1500;
 
+/// Recommended UDP socket buffer size (4 MiB) for server/relay sockets.
+pub const DEFAULT_UDP_SOCKET_BUFFER_BYTES: usize = 4 * 1024 * 1024;
+
+/// Recommended UDP socket buffer size (2 MiB) for P2P client sockets.
+pub const CLIENT_UDP_SOCKET_BUFFER_BYTES: usize = 2 * 1024 * 1024;
+
+/// Best-effort tuning of kernel `SO_RCVBUF` and `SO_SNDBUF` on a Tokio `UdpSocket`
+/// to prevent silent kernel tail-drops during video keyframe bursts.
+pub fn tune_udp_socket(socket: &tokio::net::UdpSocket, recv_bytes: usize, send_bytes: usize) {
+    let sock_ref = socket2::SockRef::from(socket);
+    let _ = sock_ref.set_recv_buffer_size(recv_bytes);
+    let _ = sock_ref.set_send_buffer_size(send_bytes);
+}
+
 /// Network and signaling errors.
 #[derive(Debug, Error)]
 pub enum NetError {

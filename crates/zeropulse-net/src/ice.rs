@@ -21,11 +21,12 @@ pub async fn discover_reflexive_addr(
         kind: StunKind::Request,
         tx_id,
         mapped_addr: None,
-    };
-    socket.send_to(&req.encode(), stun_server).await?;
+    }
+    .encode();
 
     let deadline = Instant::now() + timeout;
     let mut buf = [0u8; DEFAULT_MAX_UDP_BYTES];
+    let mut retry_interval = tokio::time::interval(Duration::from_millis(400));
 
     loop {
         let now = Instant::now();
@@ -33,18 +34,27 @@ pub async fn discover_reflexive_addr(
             return Err(NetError::StunTimeout);
         }
         let remaining = deadline - now;
-        match tokio::time::timeout(remaining, socket.recv_from(&mut buf)).await {
-            Ok(Ok((len, _from))) => {
-                if let Ok(pkt) = StunPacket::decode(&buf[..len]) {
-                    if pkt.kind == StunKind::Response && pkt.tx_id == tx_id {
-                        if let Some(addr) = pkt.mapped_addr {
-                            return Ok(addr);
+
+        tokio::select! {
+            _ = retry_interval.tick() => {
+                let _ = socket.send_to(&req, stun_server).await;
+            }
+            recv_res = tokio::time::timeout(remaining, socket.recv_from(&mut buf)) => {
+                match recv_res {
+                    Ok(Ok((len, _from))) => {
+                        if let Ok(pkt) = StunPacket::decode(&buf[..len]) {
+                            if pkt.kind == StunKind::Response && pkt.tx_id == tx_id {
+                                if let Some(addr) = pkt.mapped_addr {
+                                    return Ok(addr);
+                                }
+                            }
                         }
                     }
+                    Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionReset => {}
+                    Ok(Err(e)) => return Err(NetError::Io(e)),
+                    Err(_) => return Err(NetError::StunTimeout),
                 }
             }
-            Ok(Err(e)) => return Err(NetError::Io(e)),
-            Err(_) => return Err(NetError::StunTimeout),
         }
     }
 }
