@@ -83,15 +83,35 @@ pub fn render_home(
                 .spacing([8.0, 6.0])
                 .show(ui, |ui| {
                     ui.label(egui::RichText::new("ID Remoto:").color(TEXT_MUTED));
+                    let id_edit_id = egui::Id::new("remote_peer_id_input");
                     let id_resp = ui.add(
                         egui::TextEdit::singleline(remote_peer_id)
+                            .id(id_edit_id)
                             .hint_text("Ex.: 0 000 000 000")
                             .desired_width(180.0),
                     );
                     if id_resp.changed() {
                         let formatted = auto_format_peer_id_input(remote_peer_id);
                         if formatted != *remote_peer_id {
+                            let old_text = remote_peer_id.clone();
                             *remote_peer_id = formatted;
+                            if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), id_edit_id)
+                            {
+                                let old_idx = state
+                                    .cursor
+                                    .char_range()
+                                    .map(|r| r.primary.index)
+                                    .unwrap_or_else(|| old_text.chars().count());
+                                let new_idx = cursor_pos_after_format(
+                                    &old_text,
+                                    remote_peer_id,
+                                    old_idx,
+                                );
+                                state.cursor.set_char_range(Some(
+                                    egui::text::CCursorRange::one(egui::text::CCursor::new(new_idx)),
+                                ));
+                                state.store(ui.ctx(), id_edit_id);
+                            }
                         }
                     }
                     ui.end_row();
@@ -176,4 +196,37 @@ pub fn render_home(
     }
 
     action
+}
+
+fn cursor_pos_after_format(old_text: &str, new_text: &str, old_char_idx: usize) -> usize {
+    let digits_before = old_text
+        .chars()
+        .take(old_char_idx)
+        .filter(|c| c.is_ascii_digit())
+        .count();
+    if digits_before == 0 {
+        return 0;
+    }
+    let mut seen_digits = 0usize;
+    for (idx, ch) in new_text.chars().enumerate() {
+        if ch.is_ascii_digit() {
+            seen_digits += 1;
+            if seen_digits == digits_before {
+                return idx + 1;
+            }
+        }
+    }
+    new_text.chars().count()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cursor_tracks_digit_position_after_auto_format() {
+        assert_eq!(cursor_pos_after_format("48", "4 8", 2), 3);
+        assert_eq!(cursor_pos_after_format("4 8291", "4 829 1", 6), 7);
+        assert_eq!(cursor_pos_after_format("4 ", "4", 2), 1);
+    }
 }
