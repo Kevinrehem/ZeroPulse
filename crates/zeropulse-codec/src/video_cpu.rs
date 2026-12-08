@@ -14,6 +14,7 @@ pub struct OpenH264Encoder {
     bitrate_bps: u32,
     sequence: u64,
     force_next_keyframe: bool,
+    last_dimensions: Option<(u32, u32)>,
 }
 
 impl OpenH264Encoder {
@@ -28,6 +29,7 @@ impl OpenH264Encoder {
             bitrate_bps,
             sequence: 0,
             force_next_keyframe: false,
+            last_dimensions: None,
         })
     }
 
@@ -59,6 +61,20 @@ impl VideoEncoder for OpenH264Encoder {
                 frame.data.len(),
                 expected_min_bytes
             )));
+        }
+
+        if self.last_dimensions != Some((frame.width, frame.height)) {
+            if self.last_dimensions.is_some() {
+                let config = EncoderConfig::new().set_bitrate_bps(self.bitrate_bps);
+                self.encoder = Encoder::with_api_config(openh264::OpenH264API::from_source(), config)
+                    .map_err(|e| {
+                        PlatformError::EncoderFailure(format!(
+                            "OpenH264 reinit on resolution change failed: {e}"
+                        ))
+                    })?;
+                self.force_next_keyframe = true;
+            }
+            self.last_dimensions = Some((frame.width, frame.height));
         }
 
         if self.force_next_keyframe {
@@ -202,5 +218,41 @@ mod tests {
             matches!(res, Err(CodecError::DecodeFailure(_)) | Ok(None)),
             "corrupted bitstream must return typed error or no frame without panic"
         );
+    }
+
+    #[test]
+    fn encoder_reinitializes_cleanly_on_resolution_change() {
+        let mut encoder = OpenH264Encoder::new(800_000).expect("encoder should initialize");
+        let mut decoder = OpenH264Decoder::new().expect("decoder should initialize");
+
+        let frame1 = CapturedFrame {
+            width: 320,
+            height: 240,
+            stride: 320 * 4,
+            timestamp_us: 1000,
+            data: vec![64u8; 320 * 240 * 4],
+        };
+        let chunk1 = encoder.encode(&frame1).expect("first resolution encode");
+        assert!(chunk1.keyframe);
+        let dec1 = decoder
+            .decode_packet(&chunk1.data, chunk1.timestamp_us)
+            .expect("first decode")
+            .expect("first frame");
+        assert_eq!((dec1.width, dec1.height), (320, 240));
+
+        let frame2 = CapturedFrame {
+            width: 640,
+            height: 360,
+            stride: 640 * 4,
+            timestamp_us: 2000,
+            data: vec![128u8; 640 * 360 * 4],
+        };
+        let chunk2 = encoder.encode(&frame2).expect("second resolution encode");
+        assert!(chunk2.keyframe);
+        let dec2 = decoder
+            .decode_packet(&chunk2.data, chunk2.timestamp_us)
+            .expect("second decode")
+            .expect("second frame");
+        assert_eq!((dec2.width, dec2.height), (640, 360));
     }
 }

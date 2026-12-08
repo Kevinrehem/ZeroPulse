@@ -168,6 +168,7 @@ pub struct DxgiDuplicator {
     height: u32,
     last_cursor: Option<CursorInfo>,
     frame_acquired: bool,
+    needs_initial_frame: bool,
 }
 
 #[cfg(windows)]
@@ -213,6 +214,7 @@ impl DxgiDuplicator {
             height: 0,
             last_cursor: None,
             frame_acquired: false,
+            needs_initial_frame: true,
         };
         dup.reinitialize(monitor_index)
             .map_err(|e| CaptureError::Duplication(e.to_string()))?;
@@ -329,7 +331,7 @@ impl FrameDuplicator for DxgiDuplicator {
             });
         }
 
-        if frame_info.LastPresentTime == 0 {
+        if frame_info.LastPresentTime == 0 && !self.needs_initial_frame {
             self.release_frame_if_held();
             return Ok(None);
         }
@@ -383,6 +385,7 @@ impl FrameDuplicator for DxgiDuplicator {
         }
 
         self.release_frame_if_held();
+        self.needs_initial_frame = false;
 
         Ok(Some(CapturedFrame {
             width: desc.Width,
@@ -448,6 +451,7 @@ impl FrameDuplicator for DxgiDuplicator {
                     })?;
                     self.duplication = Some(dup);
                     self.monitor_index = monitor_index;
+                    self.needs_initial_frame = true;
                     return Ok(());
                 }
                 desktop_idx += 1;

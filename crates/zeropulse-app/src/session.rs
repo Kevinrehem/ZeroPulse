@@ -218,6 +218,7 @@ impl SessionController {
     pub fn reset(&mut self, mode: SessionMode) {
         self.state_machine = SessionStateMachine::new(mode);
         self.active_monitor_index = 0;
+        self.total_monitors = 1;
     }
 
     pub fn active_permissions(&self) -> SessionPermissions {
@@ -354,5 +355,20 @@ mod tests {
         ctrl.reset(SessionMode::AdHoc);
         assert_eq!(ctrl.state(), SessionState::Idle);
         assert_eq!(ctrl.active_monitor_index(), 0);
+    }
+
+    #[test]
+    fn monitor_count_unlocks_monitor_switch_indicator() {
+        let mut ctrl = SessionController::new(SessionMode::AdHoc, 1);
+        assert!(ctrl
+            .handle_control(&ControlMessage::MonitorSwitch { monitor_index: 1 })
+            .is_ok());
+        assert_eq!(ctrl.active_monitor_index(), 0);
+
+        ctrl.handle_control(&ControlMessage::MonitorCount { count: 2 })
+            .expect("monitor count");
+        ctrl.handle_control(&ControlMessage::MonitorSwitch { monitor_index: 1 })
+            .expect("monitor switch");
+        assert_eq!(ctrl.active_monitor_index(), 1);
     }
 }

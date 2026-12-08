@@ -235,7 +235,11 @@ impl eframe::App for ZeroPulseApp {
                     latest_video_frame = Some(captured);
                 }
                 NetEvent::RemoteMonitorCount(count) => {
-                    self.remote_monitor_count = count.max(1);
+                    let count = count.max(1);
+                    self.remote_monitor_count = count;
+                    let _ = self.controller.handle_control(&ControlMessage::MonitorCount {
+                        count: count as u32,
+                    });
                 }
                 NetEvent::AudioState {
                     selected_pids,
