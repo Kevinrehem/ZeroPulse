@@ -7,8 +7,13 @@ COPY crates ./crates
 RUN cargo build --release -p zeropulse-server
 
 FROM debian:bookworm-slim
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
+LABEL org.opencontainers.image.source="https://github.com/Kevinrehem/ZeroPulse"
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --no-create-home --uid 10001 zeropulse
 COPY --from=builder /app/target/release/zeropulse-server /usr/local/bin/zeropulse-server
+
+USER zeropulse
 
 EXPOSE 8080/tcp
 EXPOSE 3478/udp

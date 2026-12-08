@@ -1,6 +1,6 @@
 services:
   zeropulse-server:
-    build: .
+    image: ghcr.io/kevinrehem/zeropulse-server:latest
     container_name: zeropulse-server
     restart: unless-stopped
     ports:
@@ -10,7 +10,19 @@ services:
       ZEROPULSE_SIGNALING_BIND: "0.0.0.0:8080"
       ZEROPULSE_RELAY_BIND: "0.0.0.0:3478"
       ZEROPULSE_RELAY_PORT: "3478"
-      ZEROPULSE_RELAY_SECRET: "${ZEROPULSE_RELAY_SECRET:-change-me-in-production}"
+      ZEROPULSE_RELAY_SECRET: "${ZEROPULSE_RELAY_SECRET:?ZEROPULSE_RELAY_SECRET must be set}"
       ZEROPULSE_MAX_WS_MSG_BYTES: "65536"
       ZEROPULSE_MAX_UDP_BYTES: "1500"
       ZEROPULSE_RATE_LIMIT_PER_SEC: "60"
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 256M
+        reservations:
+          memory: 32M
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

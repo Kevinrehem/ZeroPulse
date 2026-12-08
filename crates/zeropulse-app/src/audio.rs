@@ -27,7 +27,11 @@ pub struct AppAudioController<B: AudioBackend> {
 
 impl AppAudioController<WasapiAudioBackend> {
     pub fn new_wasapi(permissions: SessionPermissions) -> Result<Self, AppAudioError> {
+        #[cfg(windows)]
+        let backend = WasapiAudioBackend::new();
+        #[cfg(not(windows))]
         let backend = WasapiAudioBackend::new()?;
+
         Self::with_backend(backend, permissions)
     }
 }
