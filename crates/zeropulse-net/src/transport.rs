@@ -91,6 +91,11 @@ impl PrioritizedMux {
         next
     }
 
+    /// Returns the number of queued `RealtimeMedia` chunks currently buffered.
+    pub fn media_queue_len(&self) -> usize {
+        self.media_queue.len()
+    }
+
     /// Returns the total number of stale `RealtimeMedia` frames dropped due to congestion.
     pub const fn dropped_media_frames(&self) -> u64 {
         self.dropped_media_frames

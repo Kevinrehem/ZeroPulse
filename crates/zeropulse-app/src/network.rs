@@ -717,7 +717,7 @@ impl HostVideoWorker {
                     }
 
                     if let Some((cap, enc)) = capture_pair.as_mut() {
-                        if last_capture.elapsed() < Duration::from_millis(16) {
+                        if last_capture.elapsed() < Duration::from_millis(25) {
                             std::thread::sleep(Duration::from_millis(2));
                             continue;
                         }
@@ -771,7 +771,7 @@ fn run_active_session_loop(
     let mut permissions = initial_permissions;
     let mut next_msg_id: u32 = 1;
     let mut reassembler = ChunkReassembler::default();
-    let mut mux = PrioritizedMux::new(128, Duration::ZERO);
+    let mut mux = PrioritizedMux::new(2048, Duration::ZERO);
     let mut audio_seq: u64 = 0;
 
     let host_video = if role == HandshakeRole::Responder {
@@ -977,14 +977,16 @@ fn run_active_session_loop(
                 latest_chunk = Some(chunk);
             }
             if let Some(chunk) = latest_chunk {
-                did_work = true;
-                let pkt = ProtocolMessage::MediaVideo(MediaPacket {
-                    sequence: chunk.sequence,
-                    timestamp_us: chunk.timestamp_us,
-                    keyframe: chunk.keyframe,
-                    data: chunk.data,
-                });
-                enqueue_e2ee_protocol(&mut mux, cipher, &mut next_msg_id, &pkt);
+                if chunk.keyframe || mux.media_queue_len() <= 48 {
+                    did_work = true;
+                    let pkt = ProtocolMessage::MediaVideo(MediaPacket {
+                        sequence: chunk.sequence,
+                        timestamp_us: chunk.timestamp_us,
+                        keyframe: chunk.keyframe,
+                        data: chunk.data,
+                    });
+                    enqueue_e2ee_protocol(&mut mux, cipher, &mut next_msg_id, &pkt);
+                }
             }
         }
 
@@ -1020,6 +1022,7 @@ fn run_active_session_loop(
             if prio == ChannelPriority::RealtimeMedia {
                 media_sent += 1;
                 if media_sent >= 8 {
+                    std::thread::sleep(Duration::from_micros(200));
                     break;
                 }
             }
@@ -1039,7 +1042,7 @@ fn init_host_capture(
     }
     let dup = DxgiDuplicator::new(0).ok()?;
     let cap = CaptureSession::new(dup, permissions, CaptureConfig::default()).ok()?;
-    let enc = OpenH264Encoder::new(2_500_000).ok()?;
+    let enc = OpenH264Encoder::new(1_800_000).ok()?;
     Some((cap, enc))
 }
 

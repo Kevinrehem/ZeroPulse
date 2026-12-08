@@ -473,6 +473,8 @@ impl eframe::App for ZeroPulseApp {
                         } else if self.remote_code.trim().is_empty() {
                             self.status_msg = "Informe o Código Ad-Hoc remoto.".to_owned();
                         } else {
+                            self.config.record_recent_peer(&target);
+                            let _ = self.config.save(&self.config_path);
                             if let Some(net) = &self.network {
                                 net.send(NetCommand::SendOffer {
                                     target_peer_id: target.clone(),

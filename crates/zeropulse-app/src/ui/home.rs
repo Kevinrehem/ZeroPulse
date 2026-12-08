@@ -3,7 +3,7 @@
 use eframe::egui;
 
 use super::theme::{badge, card_frame, primary_button, ACCENT_BLUE, ACCENT_GREEN, TEXT_MUTED};
-use crate::session::AppConfig;
+use crate::session::{auto_format_peer_id_input, AppConfig};
 
 pub enum HomeAction {
     None,
@@ -99,11 +99,17 @@ pub fn render_home(
                 .spacing([8.0, 6.0])
                 .show(ui, |ui| {
                     ui.label(egui::RichText::new("ID Remoto:").color(TEXT_MUTED));
-                    ui.add(
+                    let id_resp = ui.add(
                         egui::TextEdit::singleline(remote_peer_id)
-                            .hint_text("Ex.: 0000-000-000")
+                            .hint_text("Ex.: 0 000 000 000")
                             .desired_width(180.0),
                     );
+                    if id_resp.changed() {
+                        let formatted = auto_format_peer_id_input(remote_peer_id);
+                        if formatted != *remote_peer_id {
+                            *remote_peer_id = formatted;
+                        }
+                    }
                     ui.end_row();
 
                     ui.label(egui::RichText::new("Código:").color(TEXT_MUTED));
@@ -124,6 +130,21 @@ pub fn render_home(
                     action = HomeAction::SimulateIncomingRequest;
                 }
             });
+
+            if !config.recent_peer_ids.is_empty() {
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new("Recentes:").color(TEXT_MUTED).small());
+                    for recent in &config.recent_peer_ids {
+                        if ui
+                            .small_button(egui::RichText::new(recent).monospace())
+                            .clicked()
+                        {
+                            *remote_peer_id = recent.clone();
+                        }
+                    }
+                });
+            }
         });
     });
 

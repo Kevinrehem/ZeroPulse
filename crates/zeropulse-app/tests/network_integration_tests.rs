@@ -34,6 +34,7 @@ fn network_worker_validates_commands_and_urls() {
         signaling_url: "http://invalid-scheme.local:8089".to_owned(),
         relay_addr: "127.0.0.1:3478".to_owned(),
         download_dir: std::env::temp_dir(),
+        ..Default::default()
     };
 
     let worker = NetworkWorker::spawn(identity, wire_id, cfg).expect("spawn worker");

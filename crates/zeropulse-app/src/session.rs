@@ -16,6 +16,8 @@ pub struct AppConfig {
     pub signaling_url: String,
     pub relay_addr: String,
     pub download_dir: PathBuf,
+    #[serde(default)]
+    pub recent_peer_ids: Vec<String>,
 }
 
 impl Default for AppConfig {
@@ -25,11 +27,24 @@ impl Default for AppConfig {
             signaling_url: "ws://zeropulse.dungeoneer.app:8089".to_owned(),
             relay_addr: "zeropulse.dungeoneer.app:3478".to_owned(),
             download_dir,
+            recent_peer_ids: Vec::new(),
         }
     }
 }
 
 impl AppConfig {
+    /// Records a peer ID in the recent history (most recent first, max 5 entries).
+    pub fn record_recent_peer(&mut self, peer_id: &str) {
+        let formatted = auto_format_peer_id_input(peer_id.trim());
+        let normalized = normalize_peer_id(&formatted);
+        if normalized.is_empty() {
+            return;
+        }
+        self.recent_peer_ids
+            .retain(|existing| normalize_peer_id(existing) != normalized);
+        self.recent_peer_ids.insert(0, formatted);
+        self.recent_peer_ids.truncate(5);
+    }
     /// Loads configuration from JSON on disk, falling back to `Default` when missing or malformed.
     pub fn load(path: &Path) -> Self {
         let Ok(raw) = fs::read_to_string(path) else {
@@ -139,6 +154,25 @@ pub fn format_numeric_device_id(device_id: &DeviceId) -> (String, String) {
 /// Strips whitespace from a user-entered peer ID (e.g. `"4 829 103 456"` -> `"4829103456"`).
 pub fn normalize_peer_id(raw: &str) -> String {
     raw.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+/// Auto-formats numeric peer IDs as `"X XXX XXX XXX"` while preserving non-numeric IDs.
+pub fn auto_format_peer_id_input(raw: &str) -> String {
+    if raw
+        .chars()
+        .any(|c| !c.is_ascii_digit() && !c.is_whitespace())
+    {
+        return raw.to_owned();
+    }
+    let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).take(10).collect();
+    let mut out = String::with_capacity(digits.len() + 3);
+    for (idx, ch) in digits.chars().enumerate() {
+        if idx == 1 || idx == 4 || idx == 7 {
+            out.push(' ');
+        }
+        out.push(ch);
+    }
+    out
 }
 
 /// Loads an existing locally-protected `Ed25519` identity or generates and persists a new one.
@@ -269,6 +303,7 @@ mod tests {
             signaling_url: "wss://example.com/ws".to_owned(),
             relay_addr: "example.com:3478".to_owned(),
             download_dir: dir.join("dl"),
+            recent_peer_ids: vec!["4 829 103 456".to_owned()],
         };
         custom.save(&path).expect("save config");
         let loaded = AppConfig::load(&path);
@@ -298,6 +333,15 @@ mod tests {
         assert!(wire.chars().all(|c| c.is_ascii_digit()));
         assert_eq!(display.len(), 13);
         assert_eq!(normalize_peer_id(&display), wire);
+        assert_eq!(auto_format_peer_id_input(&wire), display);
+        assert_eq!(auto_format_peer_id_input("48291"), "4 829 1");
+        assert_eq!(auto_format_peer_id_input("suporte-01"), "suporte-01");
+
+        let mut cfg = AppConfig::default();
+        cfg.record_recent_peer(&wire);
+        cfg.record_recent_peer("1234567890");
+        cfg.record_recent_peer(&display);
+        assert_eq!(cfg.recent_peer_ids, vec![display, "1 234 567 890".to_owned()]);
     }
 
     #[test]
