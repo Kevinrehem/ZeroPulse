@@ -35,10 +35,15 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
 
+    let mut viewport = eframe::egui::ViewportBuilder::default()
+        .with_inner_size([980.0, 740.0])
+        .with_title("ZeroPulse — Acesso Remoto Portátil");
+    if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/icon.png")) {
+        viewport = viewport.with_icon(icon);
+    }
+
     let options = eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default()
-            .with_inner_size([980.0, 740.0])
-            .with_title("ZeroPulse — Acesso Remoto Portátil"),
+        viewport,
         renderer: eframe::Renderer::Wgpu,
         ..Default::default()
     };
